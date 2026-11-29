@@ -7,10 +7,12 @@
 //! counters from the beginning of the file, and this buffer simply refuses to
 //! answer questions about samples that have already been dropped.
 //!
-//! The capacity is fixed at construction, so memory use is independent of the
-//! length of the input.
+//! Capacity is a power of two set at construction.  Memory use stays
+//! independent of input length, and slot lookup uses one bitmask without
+//! integer division.
 
 pub struct SampleRing {
+    /// Circular storage buffer whose length is a power of two.
     data: Vec<f32>,
     /// Absolute index that the next pushed sample will get.
     write_index: u64,
@@ -18,44 +20,69 @@ pub struct SampleRing {
 
 impl SampleRing {
     pub fn new(capacity: usize) -> Self {
-        assert!(capacity > 0);
+        assert!(
+            capacity.is_power_of_two(),
+            "SampleRing capacity must be a power of two"
+        );
         SampleRing {
             data: vec![0.0; capacity],
             write_index: 0,
         }
     }
 
+    #[inline]
     pub fn capacity(&self) -> usize {
         self.data.len()
     }
 
     /// Absolute index of the sample that will be written next, i.e. one past
     /// the newest sample currently stored.
+    #[inline]
     pub fn write_index(&self) -> u64 {
         self.write_index
     }
 
     /// Absolute index of the oldest sample still available.
+    #[inline]
     pub fn oldest_index(&self) -> u64 {
         self.write_index
             .saturating_sub(self.data.len() as u64)
     }
 
     /// True if `index` is still stored.
+    #[inline]
     pub fn contains(&self, index: u64) -> bool {
         index >= self.oldest_index() && index < self.write_index
     }
 
-    /// Appends a sample, overwriting the oldest one.
+    /// Appends a sample and overwrites the oldest slot.
     ///
-    /// The caller is responsible for having consumed anything it still needs;
-    /// see `DeEsser::next`, which checks this before every push.
+    /// The caller must consume any sample it still needs before each push.
+    #[inline]
     pub fn push(&mut self, sample: f32) {
         let slot = self.slot(self.write_index);
         self.data[slot] = sample;
         self.write_index += 1;
     }
 
+    /// Appends `samples` (`samples.len() <= capacity()`) in at most two contiguous copies.
+    ///
+    /// The caller must consume any sample it still needs before each push.
+    #[inline]
+    pub fn push_slice(&mut self, samples: &[f32]) {
+        assert!(samples.len() <= self.data.len());
+        if samples.is_empty() {
+            return;
+        }
+        let slot = self.slot(self.write_index);
+        let (wrapped, head) = self.data.split_at_mut(slot);
+        let first = samples.len().min(head.len());
+        head[..first].copy_from_slice(&samples[..first]);
+        wrapped[..samples.len() - first].copy_from_slice(&samples[first..]);
+        self.write_index += samples.len() as u64;
+    }
+
+    #[inline]
     pub fn get(&self, index: u64) -> f32 {
         debug_assert!(self.contains(index), "sample {index} is no longer buffered");
         self.data[self.slot(index)]
@@ -63,14 +90,51 @@ impl SampleRing {
 
     /// Adds `delta` to a sample that is still buffered.  This is how the
     /// repair stage applies its correction.
+    #[inline]
     pub fn add(&mut self, index: u64, delta: f32) {
         debug_assert!(self.contains(index), "sample {index} is no longer buffered");
         let slot = self.slot(index);
         self.data[slot] += delta;
     }
 
+    /// Returns buffered samples `start .. start + len` as one or two contiguous slices.
+    #[inline]
+    pub fn slices(&self, start: u64, len: usize) -> (&[f32], &[f32]) {
+        if len == 0 {
+            return (&[], &[]);
+        }
+        self.debug_assert_range(start, len);
+        let (wrapped, head) = self.data.split_at(self.slot(start));
+        let first = len.min(head.len());
+        (&head[..first], &wrapped[..len - first])
+    }
+
+    /// Returns mutable slices for buffered samples `start .. start + len`.
+    #[inline]
+    pub fn slices_mut(&mut self, start: u64, len: usize) -> (&mut [f32], &mut [f32]) {
+        if len == 0 {
+            return (&mut [], &mut []);
+        }
+        self.debug_assert_range(start, len);
+        let slot = self.slot(start);
+        let (wrapped, head) = self.data.split_at_mut(slot);
+        let first = len.min(head.len());
+        (&mut head[..first], &mut wrapped[..len - first])
+    }
+
+    #[inline]
+    fn debug_assert_range(&self, start: u64, len: usize) {
+        debug_assert!(self.contains(start), "sample {start} is no longer buffered");
+        debug_assert!(
+            self.contains(start + len as u64 - 1),
+            "sample {} is no longer buffered",
+            start + len as u64 - 1
+        );
+    }
+
+    #[inline]
     fn slot(&self, index: u64) -> usize {
-        (index % self.data.len() as u64) as usize
+        (index as usize) & (self.data.len() - 1)
     }
 }
 
@@ -97,5 +161,54 @@ mod tests {
         ring.push(1.0);
         ring.add(0, 0.5);
         assert_eq!(ring.get(0), 1.5);
+    }
+
+    #[test]
+    fn slice_operations_handle_wrap_around_and_boundaries() {
+        let mut ring = SampleRing::new(8);
+        assert_eq!(ring.slices(0, 0), (&[][..], &[][..]));
+        assert_eq!(ring.slices_mut(0, 0), (&mut [][..], &mut [][..]));
+        ring.push_slice(&[]);
+        assert_eq!(ring.write_index(), 0);
+
+        ring.push_slice(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+        ring.push_slice(&[10.0, 20.0, 30.0, 40.0, 50.0, 60.0]);
+        assert_eq!(ring.write_index(), 12);
+        assert_eq!(ring.oldest_index(), 4);
+
+        assert_eq!(ring.slices(4, 4), (&[5.0f32, 6.0, 10.0, 20.0][..], &[][..]));
+
+        let (head, tail) = ring.slices(4, 8);
+        assert_eq!(head, &[5.0, 6.0, 10.0, 20.0]);
+        assert_eq!(tail, &[30.0, 40.0, 50.0, 60.0]);
+
+        let deltas = [100.0f32, 200.0, 300.0, 400.0, 500.0];
+        let (h_mut, t_mut) = ring.slices_mut(6, 5);
+        for (dst, &d) in h_mut.iter_mut().chain(t_mut.iter_mut()).zip(&deltas) {
+            *dst += d;
+        }
+        let expected = [5.0f32, 6.0, 110.0, 220.0, 330.0, 440.0, 550.0, 60.0];
+        for (off, &want) in expected.iter().enumerate() {
+            assert_eq!(ring.get(4 + off as u64), want);
+        }
+
+        let full = [11.0f32, 22.0, 33.0, 44.0, 55.0, 66.0, 77.0, 88.0];
+        ring.push_slice(&full);
+        assert_eq!(ring.slices(16, 4), (&full[4..8], &[][..]));
+        let (h_full, t_full) = ring.slices(12, 8);
+        assert_eq!(h_full, &full[..4]);
+        assert_eq!(t_full, &full[4..]);
+    }
+
+    #[test]
+    #[should_panic(expected = "power of two")]
+    fn rejects_zero_capacity() {
+        let _ = SampleRing::new(0);
+    }
+
+    #[test]
+    #[should_panic(expected = "power of two")]
+    fn rejects_non_power_of_two_capacity() {
+        let _ = SampleRing::new(6);
     }
 }
