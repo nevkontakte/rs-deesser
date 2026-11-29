@@ -16,7 +16,7 @@
 //! descriptive error instead of being converted, resampled or guessed at.
 
 use std::fs::File;
-use std::io::{self, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 /// The one and only sample rate this program accepts.
@@ -28,6 +28,9 @@ pub const REQUIRED_BITS_PER_SAMPLE: u16 = 16;
 
 /// `WAVE_FORMAT_PCM`, the only format tag we accept.
 const FORMAT_TAG_PCM: u16 = 1;
+
+/// Buffer size in bytes (64 KiB) for bulk OS reads and writes.
+const IO_BUF_BYTES: usize = 65_536;
 
 /// Samples travel through the pipeline as `f32` in the range -1.0 ..= +1.0.
 ///
@@ -60,34 +63,45 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
 }
 
+fn alloc_io_buf() -> Box<[u8; IO_BUF_BYTES]> {
+    vec![0u8; IO_BUF_BYTES].try_into().unwrap()
+}
+
 // ---------------------------------------------------------------------------
 // Source
 // ---------------------------------------------------------------------------
 
 /// Streaming reader for 16-bit mono PCM WAV files.
 ///
-/// The header is parsed and validated by [`WavReader::open`]; the sample data
-/// is then read lazily, a couple of bytes at a time, through a `BufReader`.
-/// Memory use does not depend on the length of the file.
+/// [`WavReader::open`] parses and validates the RIFF header.
+/// [`Iterator::next`] then reads sample data lazily in 64 KiB chunks.
+/// Memory use does not depend on file length.
 ///
 /// `Iterator::next` cannot report errors, so a read error stops the iteration
 /// (`next` returns `None`) and is stored inside the reader.  Callers must ask
 /// for it with [`WavReader::take_error`] once the pipeline has finished,
 /// otherwise a truncated file would silently look like a short file.
 pub struct WavReader<R: Read> {
+    /// Input byte stream inside the `data` chunk.
     reader: R,
     /// Number of samples not yet returned.
     remaining: u64,
     /// Total number of samples in the `data` chunk.
     total: u64,
+    /// 64-KiB heap buffer for bulk reads.
+    buf: Box<[u8; IO_BUF_BYTES]>,
+    /// Index of the next unread byte in `buf` (`0..=buf_len`).
+    buf_pos: usize,
+    /// Number of valid bytes in `buf`.
+    buf_len: usize,
+    /// Read error that stopped sample iteration, if any.
     error: Option<io::Error>,
 }
 
-impl WavReader<BufReader<File>> {
+impl WavReader<File> {
     /// Opens a file and validates that it is 16-bit mono PCM at 44100 Hz.
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
-        WavReader::new(BufReader::new(file))
+        WavReader::new(File::open(path)?)
     }
 }
 
@@ -166,6 +180,9 @@ impl<R: Read> WavReader<R> {
                         reader,
                         remaining: samples,
                         total: samples,
+                        buf: alloc_io_buf(),
+                        buf_pos: 0,
+                        buf_len: 0,
                         error: None,
                     });
                 }
@@ -187,27 +204,64 @@ impl<R: Read> WavReader<R> {
     pub fn take_error(&mut self) -> Option<io::Error> {
         self.error.take()
     }
+
+    /// Refills `buf` from `reader` and returns the next decoded sample.
+    #[cold]
+    fn refill(&mut self) -> Option<f32> {
+        if self.remaining == 0 || self.error.is_some() {
+            return None;
+        }
+
+        let leftover = self.buf_len - self.buf_pos;
+        if leftover == 1 {
+            self.buf[0] = self.buf[self.buf_pos];
+        }
+        self.buf_pos = 0;
+        self.buf_len = leftover;
+
+        let max_bytes = (self.remaining * 2).min(IO_BUF_BYTES as u64) as usize;
+        while self.buf_len < 2 {
+            match self.reader.read(&mut self.buf[self.buf_len..max_bytes]) {
+                Ok(0) => {
+                    // Premature end of file inside the `data` chunk.
+                    self.error = Some(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                    return None;
+                }
+                Ok(n) => self.buf_len += n,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    // Read error from the input stream.
+                    self.error = Some(e);
+                    return None;
+                }
+            }
+        }
+
+        let bytes = [self.buf[0], self.buf[1]];
+        self.buf_pos = 2;
+        self.remaining -= 1;
+        Some(sample_from_i16(i16::from_le_bytes(bytes)))
+    }
 }
 
 impl<R: Read> Iterator for WavReader<R> {
     type Item = f32;
 
+    #[inline]
     fn next(&mut self) -> Option<f32> {
-        if self.remaining == 0 || self.error.is_some() {
-            return None;
+        if let Some(&bytes) = self
+            .buf
+            .get(self.buf_pos..self.buf_len)
+            .and_then(|s| s.first_chunk::<2>())
+        {
+            self.buf_pos += 2;
+            self.remaining -= 1;
+            return Some(sample_from_i16(i16::from_le_bytes(bytes)));
         }
-        let mut bytes = [0u8; 2];
-        match self.reader.read_exact(&mut bytes) {
-            Ok(()) => {
-                self.remaining -= 1;
-                Some(sample_from_i16(i16::from_le_bytes(bytes)))
-            }
-            Err(e) => {
-                // Truncated or unreadable file: remember why we stopped.
-                self.error = Some(e);
-                None
-            }
-        }
+        self.refill()
     }
 }
 
@@ -221,7 +275,13 @@ impl<R: Read> Iterator for WavReader<R> {
 /// have been written, so a placeholder header is written first and patched in
 /// [`WavWriter::finish`].
 pub struct WavWriter {
-    writer: BufWriter<File>,
+    /// Output file handle.
+    file: File,
+    /// 64-KiB heap buffer for encoded PCM samples.
+    buf: Box<[u8; IO_BUF_BYTES]>,
+    /// Number of valid bytes in `buf`.
+    buf_len: usize,
+    /// Total number of samples written so far.
     samples_written: u64,
 }
 
@@ -232,30 +292,59 @@ const HEADER_LEN: u64 = 44;
 impl WavWriter {
     /// Creates the file and writes a placeholder header.
     pub fn create(path: &Path) -> io::Result<Self> {
-        let file = File::create(path)?;
-        let mut writer = BufWriter::new(file);
-        write_header(&mut writer, 0)?;
+        let mut file = File::create(path)?;
+        write_file_header(&mut file, 0)?;
         Ok(WavWriter {
-            writer,
+            file,
+            buf: alloc_io_buf(),
+            buf_len: 0,
             samples_written: 0,
         })
     }
 
     /// Appends one sample.
+    #[inline]
     pub fn write_sample(&mut self, sample: f32) -> io::Result<()> {
-        self.writer
-            .write_all(&sample_to_i16(sample).to_le_bytes())?;
-        self.samples_written += 1;
-        Ok(())
+        let bytes = sample_to_i16(sample).to_le_bytes();
+        if let Some(slot) = self
+            .buf
+            .get_mut(self.buf_len..)
+            .and_then(|s| s.first_chunk_mut::<2>())
+        {
+            *slot = bytes;
+            self.buf_len += 2;
+            self.samples_written += 1;
+            return Ok(());
+        }
+        self.flush_and_append(bytes)
     }
 
     /// Flushes the data and patches the two size fields in the header.
     pub fn finish(mut self) -> io::Result<u64> {
-        self.writer.flush()?;
-        self.writer.seek(SeekFrom::Start(0))?;
-        write_header(&mut self.writer, self.samples_written)?;
-        self.writer.flush()?;
+        self.flush_buf()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        write_file_header(&mut self.file, self.samples_written)?;
         Ok(self.samples_written)
+    }
+
+    /// Flushes `buf` when full and stores the next two PCM bytes.
+    #[cold]
+    fn flush_and_append(&mut self, bytes: [u8; 2]) -> io::Result<()> {
+        self.flush_buf()?;
+        self.buf[..2].copy_from_slice(&bytes);
+        self.buf_len = 2;
+        self.samples_written += 1;
+        Ok(())
+    }
+
+    /// Writes buffered PCM bytes in `buf` to `file`.
+    #[cold]
+    fn flush_buf(&mut self) -> io::Result<()> {
+        if self.buf_len > 0 {
+            self.file.write_all(&self.buf[..self.buf_len])?;
+            self.buf_len = 0;
+        }
+        Ok(())
     }
 }
 
@@ -272,6 +361,13 @@ where
         writer.write_sample(sample)?;
     }
     writer.finish()
+}
+
+/// Formats the 44-byte RIFF/WAVE header on the stack and writes it in one call.
+fn write_file_header(file: &mut File, samples: u64) -> io::Result<()> {
+    let mut header = [0u8; HEADER_LEN as usize];
+    write_header(&mut header.as_mut_slice(), samples)?;
+    file.write_all(&header)
 }
 
 fn write_header(writer: &mut impl Write, samples: u64) -> io::Result<()> {
@@ -339,5 +435,127 @@ mod tests {
     fn out_of_range_samples_are_clipped() {
         assert_eq!(sample_to_i16(2.0), i16::MAX);
         assert_eq!(sample_to_i16(-2.0), i16::MIN);
+    }
+
+    fn make_wav_bytes(samples: &[i16], declared_samples: usize, trailing: &[u8]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        write_header(&mut buf, declared_samples as u64).unwrap();
+        for &s in samples {
+            buf.extend_from_slice(&s.to_le_bytes());
+        }
+        buf.extend_from_slice(trailing);
+        buf
+    }
+
+    #[test]
+    fn reader_handles_odd_short_reads_interrupted_and_trailing_chunks() {
+        struct FragmentedReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            step: usize,
+        }
+
+        impl Read for FragmentedReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.step += 1;
+                if self.step % 4 == 0 {
+                    return Err(io::Error::new(io::ErrorKind::Interrupted, "simulated EINTR"));
+                }
+                if self.pos >= self.data.len() {
+                    return Ok(0);
+                }
+                let chunk = [1usize, 3, 5][self.step % 3]
+                    .min(buf.len())
+                    .min(self.data.len() - self.pos);
+                buf[..chunk].copy_from_slice(&self.data[self.pos..self.pos + chunk]);
+                self.pos += chunk;
+                Ok(chunk)
+            }
+        }
+
+        let raw_samples: Vec<i16> = (0..37).map(|i| (i * 777 - 14_000) as i16).collect();
+        let trailing = b"LIST\x04\x00\x00\x00INFO";
+        let bytes = make_wav_bytes(&raw_samples, raw_samples.len(), trailing);
+        let mut frag = FragmentedReader {
+            data: &bytes,
+            pos: 0,
+            step: 0,
+        };
+
+        let mut reader = WavReader::new(&mut frag).unwrap();
+        assert_eq!(reader.len(), raw_samples.len() as u64);
+        let decoded: Vec<i16> = (&mut reader).map(sample_to_i16).collect();
+        assert!(reader.take_error().is_none());
+        assert_eq!(decoded, raw_samples);
+        assert_eq!(&bytes[frag.pos..], trailing);
+    }
+
+    #[test]
+    fn reader_reports_unexpected_eof_on_truncated_data() {
+        let aligned = make_wav_bytes(&[100, -200, 300], 10, &[]);
+        let mut r1 = WavReader::new(aligned.as_slice()).unwrap();
+        let got1: Vec<i16> = (&mut r1).map(sample_to_i16).collect();
+        assert_eq!(got1, vec![100, -200, 300]);
+        assert_eq!(r1.take_error().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+
+        let odd = make_wav_bytes(&[100, -200, 300], 5, &[0x42]);
+        let mut r2 = WavReader::new(odd.as_slice()).unwrap();
+        let got2: Vec<i16> = (&mut r2).map(sample_to_i16).collect();
+        assert_eq!(got2, vec![100, -200, 300]);
+        assert_eq!(r2.next(), None);
+        assert_eq!(r2.take_error().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn reader_handles_empty_data_chunk_and_large_declared_size() {
+        let empty = make_wav_bytes(&[], 0, b"JUNK\x02\x00\x00\x00\x00\x00");
+        let mut r_empty = WavReader::new(empty.as_slice()).unwrap();
+        assert_eq!(r_empty.len(), 0);
+        assert_eq!(r_empty.next(), None);
+        assert!(r_empty.take_error().is_none());
+
+        // `chunk_size = 0xFFFF_FFFE` (`0x7FFF_FFFF` samples) must clamp `max_bytes`
+        // to `IO_BUF_BYTES` without overflow and report `UnexpectedEof` at stream end.
+        let mut huge = make_wav_bytes(&[1234, -5678], 2, &[]);
+        huge[40..44].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
+        let mut r_huge = WavReader::new(huge.as_slice()).unwrap();
+        assert_eq!(r_huge.len(), 0x7FFF_FFFF);
+        let got: Vec<i16> = (&mut r_huge).map(sample_to_i16).collect();
+        assert_eq!(got, vec![1234, -5678]);
+        assert_eq!(r_huge.take_error().unwrap().kind(), io::ErrorKind::UnexpectedEof);
+    }
+
+    #[test]
+    fn multi_chunk_file_round_trip_preserves_all_samples() {
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
+        let guard = TempFileGuard(std::env::temp_dir().join(format!(
+            "rs_deesser_wav_test_{}.wav",
+            std::process::id()
+        )));
+
+        assert_eq!(write_wav(&guard.0, std::iter::empty()).unwrap(), 0);
+        let mut empty_reader = WavReader::open(&guard.0).unwrap();
+        assert_eq!(empty_reader.len(), 0);
+        assert_eq!(empty_reader.next(), None);
+        assert!(empty_reader.take_error().is_none());
+
+        let want: Vec<i16> = (0..70_000)
+            .map(|i| ((i as i64 * 31_337) % 65_536 - 32_768) as i16)
+            .collect();
+
+        let written = write_wav(&guard.0, want.iter().map(|&s| sample_from_i16(s))).unwrap();
+        assert_eq!(written, want.len() as u64);
+
+        let mut reader = WavReader::open(&guard.0).unwrap();
+        assert_eq!(reader.len(), want.len() as u64);
+        let got: Vec<i16> = (&mut reader).map(sample_to_i16).collect();
+        assert!(reader.take_error().is_none());
+        assert_eq!(got, want);
     }
 }
