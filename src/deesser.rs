@@ -46,13 +46,18 @@
 //! held in one shared linear sliding window ([`InputWindow`]) and each
 //! 441-sample step peak is evaluated with [`crate::dsp::fir_step_peak`], which
 //! vectorises across 16 consecutive output positions while keeping the exact
-//! IEEE-754 `f32` left-to-right tap accumulation order.  Step completions are
+//! IEEE-754 `f32` left-to-right tap accumulation order (after rejecting quiet
+//! and out-of-band steps via exact time-domain and 1024-point forward FFT `L1`
+//! upper bounds).  Step completions are
 //! replayed in ascending `(latency, band_index)` order so event grouping and
 //! `safe_limit` transitions stay identical to sample-by-sample filtering.
 
 use std::collections::VecDeque;
 
-use crate::dsp::{design_band_pass, fir_step_peak, max_abs_slice, BandPassKernel, PeakingDesign};
+use crate::dsp::{
+    design_band_pass, fir_step_peak, max_abs_slice, BandFreqBound, BandPassKernel, PeakingDesign,
+    RealFft1024, FFT_LEN,
+};
 use crate::ring::SampleRing;
 
 // ---------------------------------------------------------------------------
@@ -93,6 +98,10 @@ const DET_COMPACT_STEPS: usize = 16;
 /// Conservative slack added to `max_b ||taps_b||_1` (~1.532) to exceed the
 /// worst-case 448-tap `f32` dot-product rounding error (`< 4.2e-5`) by >20x.
 const L1_ROUNDING_SLACK: f64 = 1e-3;
+/// Inputs at or above `1e15` skip the `f32` FFT pre-screener to avoid
+/// `xr^2 + xi^2` / butterfly overflow to `Infinity`/`NaN` (`NaN` and
+/// `+Infinity` also fail `< FFT_MAX_SAFE_INPUT`).
+const FFT_MAX_SAFE_INPUT: f32 = 1e15;
 
 // ---------------------------------------------------------------------------
 // Filter bank layout
@@ -170,6 +179,8 @@ struct Event {
 /// Everything that belongs to one sub band.
 struct Band {
     taps: Vec<f32>,
+    /// Sparse 1024-point DFT magnitude upper bound for `taps`.
+    bound: BandFreqBound,
     /// Group delay of `taps`, in samples (`taps.len() / 2`).
     latency: usize,
     /// Peaking EQ parameters used to repair this band.
@@ -335,6 +346,8 @@ pub struct DeEsser<I> {
     next_order_pos: usize,
     /// Precomputed envelope per band (`0.0` when proven `<= threshold`) for `current_step`.
     step_envelopes: [f32; BAND_COUNT],
+    /// Shared 1024-point forward real FFT scratch used to pre-screen loud steps.
+    fft: RealFft1024,
 
     /// Audio that has been read but not yet handed to the sink.  The repair
     /// stage writes its corrections directly into this buffer.
@@ -368,6 +381,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
         let mut lead_history = 0usize;
         let mut max_latency = 0usize;
         let mut max_l1 = 0.0f64;
+        let mut fft = RealFft1024::new();
 
         let bands: Vec<Band> = design_bands()
             .into_iter()
@@ -378,8 +392,10 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
                 max_l1 = max_l1.max(l1);
                 lead_history = lead_history.max(taps.len() - 1 - latency);
                 max_latency = max_latency.max(latency);
+                let bound = BandFreqBound::new(&taps, &mut fft);
                 Band {
                     taps,
+                    bound,
                     latency,
                     eq: PeakingDesign::new(
                         SAMPLE_RATE,
@@ -402,6 +418,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
         // Ensures every band finishes step `s` (`(s + 1) * step + latency_b`)
         // strictly before any band finishes step `s + 1`.
         assert!(max_latency < step_usize);
+        assert!(lead_history + step_usize + max_latency <= FFT_LEN);
 
         // Longest excerpt the repair stage can ever be asked to filter.
         let max_excerpt = (MAX_RUN_STEPS as u64 * step + 2 * crossfade) as usize;
@@ -417,6 +434,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
             current_step: 0,
             next_order_pos: 0,
             step_envelopes: [0.0; BAND_COUNT],
+            fft,
             ring: SampleRing::new(RING_CAPACITY),
             emit_index: 0,
             events: VecDeque::new(),
@@ -507,7 +525,18 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
             return [0.0; BAND_COUNT];
         }
         let step_usize = self.step as usize;
+        let threshold = self.threshold;
         let mut envelopes = [0.0f32; BAND_COUNT];
+
+        if mx < FFT_MAX_SAFE_INPUT {
+            self.fft.analyze(seg);
+            for (b, band) in self.bands.iter().enumerate() {
+                if !(band.bound.upper_bound(&self.fft, mx) <= threshold) {
+                    envelopes[b] = fir_step_peak(seg, &band.taps, lead + band.latency, step_usize);
+                }
+            }
+            return envelopes;
+        }
 
         for (b, band) in self.bands.iter().enumerate() {
             envelopes[b] = fir_step_peak(seg, &band.taps, lead + band.latency, step_usize);
@@ -1345,6 +1374,27 @@ mod tests {
                 "worst-case sign-matched peak {peak} exceeded threshold {}",
                 deesser.threshold
             );
+        }
+    }
+
+    #[test]
+    fn huge_finite_sibilant_does_not_overflow_fft_bound_to_nan_skip() {
+        // Regression test: amplitudes near `f32::MAX` (`1e37`) would overflow
+        // a 1024-point `f32` FFT to `Infinity`/`NaN`; `FFT_MAX_SAFE_INPUT` must
+        // route them directly to `fir_step_peak` rather than skipping clicks.
+        let mut input = vec![0.0f32; 4_410];
+        let mut burst = sine(BAND5_CENTER_HZ, 1.0, 1_764);
+        fade_edges(&mut burst, 220);
+        for s in &mut burst {
+            *s *= 1e37;
+        }
+        input[1_000..1_000 + burst.len()].copy_from_slice(&burst);
+
+        let got: Vec<f32> = input.iter().copied().deesser().collect();
+        let want = reference_deesser_sample_by_sample(&input);
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "sample {i}: {g} vs {w}");
         }
     }
 }

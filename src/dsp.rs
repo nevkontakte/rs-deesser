@@ -1,11 +1,12 @@
-//! Signal processing building blocks: a band-pass FIR used by the detector and
-//! a peaking (bell) IIR filter used by the repair stage.
+//! Signal processing building blocks: a band-pass FIR and 1024-point forward
+//! FFT bound used by the detector, plus a peaking (bell) IIR filter used by
+//! the repair stage.
 //!
 //! Everything here is portable floating point arithmetic (`#![forbid(unsafe_code)]`,
 //! no target-specific intrinsics).  Filter design is done in `f64` (it happens
-//! once, at start-up), FIR evaluation is done in `f32` (vectorising across
-//! consecutive outputs while keeping left-to-right tap order), and the biquad
-//! runs in `f64`, whose feedback path is more sensitive to rounding.
+//! once, at start-up), FIR evaluation and the FFT pre-screener run in `f32`,
+//! and the biquad runs in `f64`, whose feedback path is more sensitive to
+//! rounding.
 
 use std::f64::consts::PI;
 
@@ -266,6 +267,291 @@ pub fn max_abs_slice(slice: &[f32]) -> f32 {
 }
 
 // ---------------------------------------------------------------------------
+// 1024-point real FFT & sparse frequency-domain L1 upper bound
+// ---------------------------------------------------------------------------
+
+pub const FFT_LEN: usize = 1024;
+const HALF_FFT: usize = FFT_LEN / 2; // 512
+const BINS: usize = HALF_FFT + 1; // 513
+/// Relative stopband cutoff (`~-60 dB`, just above SFT3F's `-63 dB` sidelobes)
+/// separating explicit passband bins from the uniform stopband `tail` bound.
+const PASSBAND_CUTOFF: f64 = 1e-3;
+/// Conservative slack (`1e-3 * max|x|`, >15x larger than the combined 1024-pt
+/// FFT + 448-tap `f32` rounding bound `< 6.3e-5 * max|x|`).
+const FFT_ROUNDING_SLACK: f32 = 1e-3;
+
+/// Precomputed tables and scratch storage for a 1024-point forward real FFT
+/// (computed via a 512-point split-complex radix-2 FFT).
+///
+/// [`RealFft1024::analyze`] populates `mag[0..=512]` with conjugate-folded DFT
+/// magnitudes (`mag[0] = |X[0]|`, `mag[512] = |X[512]|`, and
+/// `mag[k] = 2 * |X[k]|` for `1..512`) together with `sum_all = sum_k mag[k]`,
+/// so for any real symmetric/general kernel `h`:
+///
+/// ```text
+///     |(x (*) h)[n]| <= (1 / 1024) * sum_{k=0}^{512} mag[k] * |H[k]|
+/// ```
+pub struct RealFft1024 {
+    bitrev: [u16; HALF_FFT],
+    /// Stage twiddles stored at `half + j` (`1..512`) for `half = 1, 2, ..., 256`.
+    tw_re: [f32; HALF_FFT],
+    tw_im: [f32; HALF_FFT],
+    /// Real-FFT unpack twiddles for `k = 1..256`: `cos/sin(2*pi*k / 1024)`.
+    unpack_cos: [f32; HALF_FFT / 2],
+    unpack_sin: [f32; HALF_FFT / 2],
+    re: [f32; HALF_FFT],
+    im: [f32; HALF_FFT],
+    mag: [f32; BINS],
+    sum_all: f32,
+}
+
+impl RealFft1024 {
+    pub fn new() -> Self {
+        let mut bitrev = [0u16; HALF_FFT];
+        for (i, slot) in bitrev.iter_mut().enumerate() {
+            *slot = (i as u16).reverse_bits() >> (16 - 9);
+        }
+
+        let mut tw_re = [0.0f32; HALF_FFT];
+        let mut tw_im = [0.0f32; HALF_FFT];
+        let mut half = 1usize;
+        while half < HALF_FFT {
+            let step = -PI / half as f64;
+            for j in 0..half {
+                let angle = step * j as f64;
+                tw_re[half + j] = angle.cos() as f32;
+                tw_im[half + j] = angle.sin() as f32;
+            }
+            half *= 2;
+        }
+
+        let mut unpack_cos = [0.0f32; HALF_FFT / 2];
+        let mut unpack_sin = [0.0f32; HALF_FFT / 2];
+        for k in 0..(HALF_FFT / 2) {
+            let angle = 2.0 * PI * k as f64 / FFT_LEN as f64;
+            unpack_cos[k] = angle.cos() as f32;
+            unpack_sin[k] = angle.sin() as f32;
+        }
+
+        RealFft1024 {
+            bitrev,
+            tw_re,
+            tw_im,
+            unpack_cos,
+            unpack_sin,
+            re: [0.0; HALF_FFT],
+            im: [0.0; HALF_FFT],
+            mag: [0.0; BINS],
+            sum_all: 0.0,
+        }
+    }
+
+    /// Computes folded 1024-point DFT magnitudes of `input` (`input.len() <= 1024`,
+    /// zero-padded to 1024 samples).
+    pub fn analyze(&mut self, input: &[f32]) {
+        assert!(input.len() <= FFT_LEN);
+        let pairs = input.len() / 2;
+
+        for m in 0..pairs {
+            let dst = (self.bitrev[m] as usize) & (HALF_FFT - 1);
+            self.re[dst] = input[2 * m];
+            self.im[dst] = input[2 * m + 1];
+        }
+        let mut zero_from = pairs;
+        if input.len() % 2 == 1 {
+            let dst = (self.bitrev[pairs] as usize) & (HALF_FFT - 1);
+            self.re[dst] = input[2 * pairs];
+            self.im[dst] = 0.0;
+            zero_from += 1;
+        }
+        for m in zero_from..HALF_FFT {
+            let dst = (self.bitrev[m] as usize) & (HALF_FFT - 1);
+            self.re[dst] = 0.0;
+            self.im[dst] = 0.0;
+        }
+
+        // Stage 0 (half = 1, twiddle = 1 + 0i): pure add/sub.
+        for base in (0..HALF_FFT).step_by(2) {
+            let ur = self.re[base];
+            let ui = self.im[base];
+            let vr = self.re[base + 1];
+            let vi = self.im[base + 1];
+            self.re[base] = ur + vr;
+            self.im[base] = ui + vi;
+            self.re[base + 1] = ur - vr;
+            self.im[base + 1] = ui - vi;
+        }
+
+        // Remaining stages: half = 2, 4, 8, ..., 256.  Splitting each block
+        // into disjoint `lo` and `hi` slices allows clean auto-vectorisation.
+        let mut half = 2usize;
+        while half < HALF_FFT {
+            let step = half * 2;
+            let tw_r = &self.tw_re[half..step];
+            let tw_i = &self.tw_im[half..step];
+            for (block_re, block_im) in self
+                .re
+                .chunks_exact_mut(step)
+                .zip(self.im.chunks_exact_mut(step))
+            {
+                let (lo_re, hi_re) = block_re.split_at_mut(half);
+                let (lo_im, hi_im) = block_im.split_at_mut(half);
+                for j in 0..half {
+                    let wr = tw_r[j];
+                    let wi = tw_i[j];
+                    let hr = hi_re[j];
+                    let hi = hi_im[j];
+                    let tr = hr * wr - hi * wi;
+                    let ti = hr * wi + hi * wr;
+                    let ur = lo_re[j];
+                    let ui = lo_im[j];
+                    hi_re[j] = ur - tr;
+                    hi_im[j] = ui - ti;
+                    lo_re[j] = ur + tr;
+                    lo_im[j] = ui + ti;
+                }
+            }
+            half = step;
+        }
+
+        // Unpack 1024-point real spectrum magnitudes:
+        // mag[0] = |X[0]|, mag[512] = |X[512]|, mag[k] = 2 * |X[k]| for 1..512.
+        let dc = (self.re[0] + self.im[0]).abs();
+        let nyq = (self.re[0] - self.im[0]).abs();
+        self.mag[0] = dc;
+        self.mag[HALF_FFT] = nyq;
+        let mut sum_all = dc + nyq;
+
+        // Center bin k = 256: 2 * |X[256]| = 2 * |Z[256]|.
+        let c256 = 2.0 * (self.re[256] * self.re[256] + self.im[256] * self.im[256]).sqrt();
+        self.mag[256] = c256;
+        sum_all += c256;
+
+        for k in 1..256 {
+            let mirror = HALF_FFT - k;
+            let zr1 = self.re[k];
+            let zi1 = self.im[k];
+            let zr2 = self.re[mirror];
+            let zi2 = self.im[mirror];
+
+            let er = zr1 + zr2;
+            let ei = zi1 - zi2;
+            let or = zi1 + zi2;
+            let oi = zr2 - zr1;
+
+            let ck = self.unpack_cos[k];
+            let sk = self.unpack_sin[k];
+            let tr = ck * or + sk * oi;
+            let ti = ck * oi - sk * or;
+
+            let xr_lo = er + tr;
+            let xi_lo = ei + ti;
+            let m_lo = (xr_lo * xr_lo + xi_lo * xi_lo).sqrt();
+
+            let xr_hi = er - tr;
+            let xi_hi = ti - ei;
+            let m_hi = (xr_hi * xr_hi + xi_hi * xi_hi).sqrt();
+
+            self.mag[k] = m_lo;
+            self.mag[mirror] = m_hi;
+            sum_all += m_lo + m_hi;
+        }
+
+        self.sum_all = sum_all;
+    }
+}
+
+/// Sparse representation of `|H_b[k]|` on `0..=512` for fast upper-bounding of
+/// `max_n |(w (*) h_b)[n]| <= (1/1024) * sum_k mag[k] * |H_b[k]|`.
+pub struct BandFreqBound {
+    k_lo: usize,
+    k_hi: usize,
+    /// `(|H_b[k]| - tail)` for `k in k_lo..k_hi`, inflated upward so rounding
+    /// can only make the upper bound more conservative.
+    weights: Vec<f32>,
+    /// `max_{k not in k_lo..k_hi} |H_b[k]|`, inflated upward.
+    tail: f32,
+}
+
+impl BandFreqBound {
+    pub fn new(taps: &[f32], fft: &mut RealFft1024) -> Self {
+        assert!(taps.len() <= FFT_LEN);
+        fft.analyze(taps);
+
+        // Recover `|H_b[k]|` from `fft.mag` (undoing the factor of 2 on
+        // interior bins `1..512`) and inflate conservatively by `+100 ppm + 1e-5`
+        // so `f32` FFT error (`< 2e-7`) never underestimates `|H_b[k]|`.
+        let mut h_mag = [0.0f64; BINS];
+        for (k, slot) in h_mag.iter_mut().enumerate() {
+            let unscaled = if k == 0 || k == HALF_FFT {
+                fft.mag[k] as f64
+            } else {
+                0.5 * fft.mag[k] as f64
+            };
+            *slot = unscaled * 1.0001 + 1e-5;
+        }
+
+        let mut k_lo = 0usize;
+        while k_lo < BINS && h_mag[k_lo] <= PASSBAND_CUTOFF {
+            k_lo += 1;
+        }
+        let mut k_hi = BINS;
+        while k_hi > k_lo && h_mag[k_hi - 1] <= PASSBAND_CUTOFF {
+            k_hi -= 1;
+        }
+
+        let mut tail_f64 = 0.0f64;
+        for (k, &v) in h_mag.iter().enumerate() {
+            if k < k_lo || k >= k_hi {
+                tail_f64 = tail_f64.max(v);
+            }
+        }
+        let tail = (tail_f64 as f32).next_up();
+        let weights = h_mag[k_lo..k_hi]
+            .iter()
+            .map(|&v| ((v - tail_f64).max(0.0) as f32).next_up())
+            .collect();
+
+        BandFreqBound {
+            k_lo,
+            k_hi,
+            weights,
+            tail,
+        }
+    }
+
+    /// Upper-bounds `fir_step_peak` on the window most recently passed to
+    /// `fft.analyze` (valid for normal finite inputs `1e-12 <= max_abs_input < 1e15`),
+    /// including conservative IEEE-754 `f32` rounding slack.
+    #[inline]
+    pub fn upper_bound(&self, fft: &RealFft1024, max_abs_input: f32) -> f32 {
+        let passband = dot_slice(&fft.mag[self.k_lo..self.k_hi], &self.weights);
+        (self.tail * fft.sum_all + passband) * (1.0 / FFT_LEN as f32)
+            + FFT_ROUNDING_SLACK * max_abs_input
+    }
+}
+
+#[inline]
+fn dot_slice(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    let mut lanes = [0.0f32; 4];
+    let mut a_chunks = a.chunks_exact(4);
+    let mut b_chunks = b.chunks_exact(4);
+    for (ac, bc) in (&mut a_chunks).zip(&mut b_chunks) {
+        let ac: &[f32; 4] = ac.try_into().unwrap();
+        let bc: &[f32; 4] = bc.try_into().unwrap();
+        for i in 0..4 {
+            lanes[i] += ac[i] * bc[i];
+        }
+    }
+    let mut total = (lanes[0] + lanes[1]) + (lanes[2] + lanes[3]);
+    for (&av, &bv) in a_chunks.remainder().iter().zip(b_chunks.remainder()) {
+        total += av * bv;
+    }
+    total
+}
+
+// ---------------------------------------------------------------------------
 // Peaking (bell) EQ
 // ---------------------------------------------------------------------------
 
@@ -511,5 +797,96 @@ mod tests {
         assert_eq!(max_abs_slice(&data), f32::INFINITY);
         data[9] = -f32::NAN;
         assert!(max_abs_slice(&data).is_nan());
+    }
+
+    #[test]
+    fn real_fft_1024_matches_naive_dft_for_even_and_odd_lengths() {
+        let mut fft = RealFft1024::new();
+        for len in [0usize, 1, 157, 448, 888, FFT_LEN] {
+            let mut x = vec![0.0f32; len];
+            for (n, slot) in x.iter_mut().enumerate() {
+                let t = n as f64 / FS;
+                *slot = (0.4 * (2.0 * PI * 440.0 * t).sin()
+                    - 0.3 * (2.0 * PI * 3200.0 * t + 0.7).cos()
+                    + 0.2 * (2.0 * PI * 11025.0 * t).cos()
+                    + 0.05 * ((n % 7) as f64 - 3.0)) as f32;
+            }
+            fft.analyze(&x);
+
+            let mut ref_sum = 0.0f64;
+            for k in 0..BINS {
+                let mut re = 0.0f64;
+                let mut im = 0.0f64;
+                let freq = 2.0 * PI * k as f64 / FFT_LEN as f64;
+                for (n, &sample) in x.iter().enumerate() {
+                    let angle = freq * n as f64;
+                    re += sample as f64 * angle.cos();
+                    im -= sample as f64 * angle.sin();
+                }
+                let weight = if k == 0 || k == HALF_FFT { 1.0 } else { 2.0 };
+                let expected = weight * re.hypot(im);
+                ref_sum += expected;
+                let err = (fft.mag[k] as f64 - expected).abs();
+                assert!(
+                    err < 5e-3,
+                    "len={len} bin {k}: got {}, expected {expected} (err {err})",
+                    fft.mag[k]
+                );
+            }
+            assert!((fft.sum_all as f64 - ref_sum).abs() < 5e-2);
+        }
+    }
+
+    #[test]
+    fn band_freq_bound_upper_bounds_fir_step_peak_across_adversarial_signals() {
+        let mut fft = RealFft1024::new();
+        let kernel_lo = design_band_pass(FS, 2500.0, 2808.37);
+        let kernel_hi = design_band_pass(FS, 7121.56, 8000.0);
+        for kernel in [&kernel_lo, &kernel_hi] {
+            let bound = BandFreqBound::new(&kernel.taps, &mut fft);
+            let lead = 223usize;
+            let step = 441usize;
+            let win_len = lead + step + 224;
+
+            // Test impulse, passband centre tone, DC, Nyquist, quarter-rate bin 256,
+            // and maximum safe FFT input scale (`1e15_f32.next_down()`).
+            let mut signals: Vec<Vec<f32>> = Vec::new();
+            let mut impulse = vec![0.0f32; win_len];
+            impulse[lead + 100] = 1.0;
+            signals.push(impulse);
+
+            let top_scale = 1e15_f32.next_down() as f64;
+            signals.push(
+                (0..win_len)
+                    .map(|n| (top_scale * (2.0 * PI * kernel.center_hz * n as f64 / FS).cos()) as f32)
+                    .collect(),
+            );
+
+            for &freq in &[0.0, kernel.center_hz, FS * 0.25, FS * 0.5] {
+                signals.push(
+                    (0..win_len)
+                        .map(|n| {
+                            if freq == 0.0 {
+                                0.25
+                            } else {
+                                (0.25 * (2.0 * PI * freq * n as f64 / FS).cos()) as f32
+                            }
+                        })
+                        .collect(),
+                );
+            }
+
+            for sig in &signals {
+                let mx = max_abs_slice(sig);
+                fft.analyze(sig);
+                let ub = bound.upper_bound(&fft, mx);
+                let exact = fir_step_peak(sig, &kernel.taps, lead + kernel.latency, step);
+                assert!(
+                    ub.is_finite() && ub >= exact,
+                    "upper_bound {ub} < fir_step_peak {exact} for center_hz={}",
+                    kernel.center_hz
+                );
+            }
+        }
     }
 }
