@@ -354,6 +354,9 @@ pub struct DeEsser<I> {
     ring: SampleRing,
     /// Absolute index of the next sample to be returned by `next`.
     emit_index: u64,
+    /// Cached `compute_safe_limit()`, refreshed after every checkpoint and in
+    /// `finish_stream`.
+    safe_limit: u64,
 
     /// Detected events that are not part of a closed group yet, ordered by
     /// `start_step`.
@@ -437,6 +440,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
             fft,
             ring: SampleRing::new(RING_CAPACITY),
             emit_index: 0,
+            safe_limit: 0,
             events: VecDeque::new(),
             group: Vec::new(),
             group_start: 0,
@@ -509,6 +513,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
 
         // A step boundary was just crossed, so events/groups may now be final.
         self.advance_grouping();
+        self.safe_limit = self.compute_safe_limit();
     }
 
     /// Computes all ten band envelopes for `step_index` (whose window was just
@@ -763,7 +768,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
 
     /// Absolute index up to which samples are final and may be handed to the
     /// sink.
-    fn safe_limit(&self) -> u64 {
+    fn compute_safe_limit(&self) -> u64 {
         if self.input_done {
             // Everything has been detected and repaired already.
             return self.ring.write_index();
@@ -822,16 +827,19 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
         }
 
         self.input_done = true;
+        self.safe_limit = self.compute_safe_limit();
     }
 }
 
 impl<I: Iterator<Item = f32>> Iterator for DeEsser<I> {
     type Item = f32;
 
+    #[inline]
     fn next(&mut self) -> Option<f32> {
         loop {
+            debug_assert_eq!(self.safe_limit, self.compute_safe_limit());
             // 1. Hand out a sample that can no longer be modified.
-            if self.emit_index < self.safe_limit() {
+            if self.emit_index < self.safe_limit {
                 let sample = self.ring.get(self.emit_index);
                 self.emit_index += 1;
                 return Some(sample);
