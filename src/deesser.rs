@@ -33,7 +33,7 @@
 //!
 //! Samples flow through a ring buffer.  The detector runs ahead of the output,
 //! and a sample is only handed to the sink once no future correction can reach
-//! it any more, which is decided by [`DeEsser::safe_limit`].  Two safety
+//! it any more, which is decided by [`DeEsser::compute_safe_limit`].  Two safety
 //! limits that the original Nyquist plug-in did not have keep the look-ahead
 //! bounded on dense material: a single run is cut after `MAX_RUN_STEPS`, and a
 //! group is closed after `MAX_GROUP_SAMPLES`.  Nothing here scales with the
@@ -548,6 +548,8 @@ pub struct DeEsser<I, D = MultiBandDetector> {
     ring: SampleRing,
     /// Absolute index of the next sample to be returned by `next`.
     emit_index: u64,
+    /// Cached [`Self::compute_safe_limit`] value that `advance_detection` and `finish_stream` update.
+    safe_limit: u64,
 
     /// Detected events that are not part of a closed group yet, ordered by
     /// `start_step`.
@@ -596,6 +598,7 @@ impl<I: Iterator<Item = f32>, D: BandDetector<I>> DeEsser<I, D> {
             crossfade,
             ring: SampleRing::new(RING_CAPACITY),
             emit_index: 0,
+            safe_limit: 0,
             events: VecDeque::new(),
             group: Vec::new(),
             group_start: 0,
@@ -647,6 +650,7 @@ impl<I: Iterator<Item = f32>, D: BandDetector<I>> DeEsser<I, D> {
         // Nothing downstream can change unless a step boundary was crossed.
         if any_step_closed {
             self.advance_grouping();
+            self.safe_limit = self.compute_safe_limit();
         }
     }
 
@@ -852,7 +856,7 @@ impl<I: Iterator<Item = f32>, D: BandDetector<I>> DeEsser<I, D> {
 
     /// Absolute index up to which samples are final and may be handed to the
     /// sink.
-    fn safe_limit(&self) -> u64 {
+    fn compute_safe_limit(&self) -> u64 {
         if self.input_done {
             // Everything has been detected and repaired already.
             return self.ring.write_index();
@@ -864,6 +868,7 @@ impl<I: Iterator<Item = f32>, D: BandDetector<I>> DeEsser<I, D> {
             // its start, so nothing from there on may leave yet.
             limit = limit.min(self.group_start);
         }
+        debug_assert!(limit <= self.ring.write_index());
         limit.min(self.ring.write_index())
     }
 
@@ -902,16 +907,19 @@ impl<I: Iterator<Item = f32>, D: BandDetector<I>> DeEsser<I, D> {
         }
 
         self.input_done = true;
+        self.safe_limit = self.compute_safe_limit();
     }
 }
 
 impl<I: Iterator<Item = f32>, D: BandDetector<I>> Iterator for DeEsser<I, D> {
     type Item = f32;
 
+    #[inline]
     fn next(&mut self) -> Option<f32> {
         loop {
+            debug_assert_eq!(self.safe_limit, self.compute_safe_limit());
             // 1. Hand out a sample that can no longer be modified.
-            if self.emit_index < self.safe_limit() {
+            if self.emit_index < self.safe_limit {
                 let sample = self.ring.get(self.emit_index);
                 self.emit_index += 1;
                 return Some(sample);
