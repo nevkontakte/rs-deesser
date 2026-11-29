@@ -46,8 +46,9 @@
 //!
 //! * [`ScalarDetector`] runs ten [`crate::dsp::Fir`] filters sample by sample.
 //!   [`ScalarDeEsser`] wraps this detector to expose the reference pipeline.
-//! * [`MultiBandDetector`] evaluates steps across 16 output lanes per band in
-//!   [`crate::dsp::MultiBandFir`] with [`crate::dsp::VectorizedFir`].
+//! * [`MultiBandDetector`] screens each step with a 1024-point FFT in
+//!   [`crate::dsp::MultiBandFir`] and evaluates active bands across 16 output
+//!   lanes with [`crate::dsp::VectorizedFir`].
 //!
 //! [`MultiBandFir`](crate::dsp::MultiBandFir) keeps its own 888-sample window
 //! and does not read [`SampleRing`] directly.  [`DeEsser::repair_group`]
@@ -222,6 +223,7 @@ pub trait BandDetector<I> {
         inner: &mut I,
         ring: &mut SampleRing,
         emit_index: u64,
+        threshold: f32,
         on_step: impl FnMut(usize, u64, f32),
     ) -> bool;
 
@@ -300,6 +302,7 @@ impl<I: Iterator<Item = f32>> BandDetector<I> for ScalarDetector {
         inner: &mut I,
         ring: &mut SampleRing,
         emit_index: u64,
+        _threshold: f32,
         mut on_step: impl FnMut(usize, u64, f32),
     ) -> bool {
         let Some(sample) = inner.next() else {
@@ -431,6 +434,7 @@ impl MultiBandDetector {
         inner: &mut I,
         ring: &mut SampleRing,
         emit_index: u64,
+        threshold: f32,
     ) -> bool {
         if !self.seeded {
             let lookahead = self.filter_bank.max_latency();
@@ -442,7 +446,7 @@ impl MultiBandDetector {
         if ring.write_index() < (self.current_step + 1) * self.step as u64 {
             return false;
         }
-        self.envelopes = self.filter_bank.process_step(&self.read_buf);
+        self.envelopes = self.filter_bank.process_step(&self.read_buf, threshold);
         true
     }
 }
@@ -453,9 +457,10 @@ impl<I: Iterator<Item = f32>> BandDetector<I> for MultiBandDetector {
         inner: &mut I,
         ring: &mut SampleRing,
         emit_index: u64,
+        threshold: f32,
         mut on_step: impl FnMut(usize, u64, f32),
     ) -> bool {
-        if self.order_pos == 0 && !self.prepare_step(inner, ring, emit_index) {
+        if self.order_pos == 0 && !self.prepare_step(inner, ring, emit_index, threshold) {
             return false;
         }
 
@@ -622,6 +627,7 @@ impl<I: Iterator<Item = f32>, D: BandDetector<I>> DeEsser<I, D> {
                 inner,
                 ring,
                 *emit_index,
+                threshold,
                 |band_index, step_index, envelope| {
                     any_step_closed = true;
                     bands[band_index].steps_done = step_index + 1;
@@ -1193,6 +1199,24 @@ mod tests {
                     "EOF mismatch at length={length}, sample={i}: {g} vs {w}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn huge_finite_sibilant_skips_fft_overflow_and_matches_scalar_deesser() {
+        let mut input = vec![0.0f32; 4_410];
+        let mut burst = sine(BAND5_CENTER_HZ, 1.0, 1_764);
+        fade_edges(&mut burst, 220);
+        for s in &mut burst {
+            *s *= 1e37;
+        }
+        input[1_000..1_000 + burst.len()].copy_from_slice(&burst);
+
+        let got: Vec<f32> = DeEsser::new(input.iter().copied()).collect();
+        let want: Vec<f32> = ScalarDeEsser::new(input.iter().copied()).collect();
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "sample {i}: {g} vs {w}");
         }
     }
 
