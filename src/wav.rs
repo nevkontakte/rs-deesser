@@ -44,19 +44,15 @@ pub fn sample_from_i16(raw: i16) -> f32 {
 
 /// Inverse of [`sample_from_i16`], with clipping.
 ///
-/// `+1.0` would map to 32768, which does not fit into an `i16`, so the
-/// positive side is clamped to 32767.  Rounding is to nearest, which makes the
-/// round trip `i16 -> f32 -> i16` exact for every input value.
+/// `+1.0` maps to `32768`, which exceeds `i16::MAX`, so `sample_to_i16` clips
+/// the positive side to `32767`.  Values round to nearest with halfway values
+/// away from zero.  Every `i16` value survives `i16 -> f32 -> i16` without loss.
 #[inline]
 pub fn sample_to_i16(sample: f32) -> i16 {
-    let scaled = (sample * 32768.0).round();
-    if scaled >= 32767.0 {
-        i16::MAX
-    } else if scaled <= -32768.0 {
-        i16::MIN
-    } else {
-        scaled as i16
-    }
+    // `f64` arithmetic keeps `d +- 0.5` exact near `0.5 - 2^-25` (`sample = 0x377f_ffff`).
+    // Rust's `as i16` cast clips out-of-range values and maps `NaN` to `0`.
+    let d = sample as f64 * 32768.0;
+    (d + 0.5_f64.copysign(d)) as i16
 }
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
@@ -428,6 +424,66 @@ mod tests {
         // otherwise "source connected straight to sink" would not be a copy.
         for raw in i16::MIN..=i16::MAX {
             assert_eq!(sample_to_i16(sample_from_i16(raw)), raw);
+        }
+    }
+
+    #[test]
+    fn fast_sample_to_i16_matches_roundf_at_all_boundaries() {
+        fn ref_sample_to_i16(sample: f32) -> i16 {
+            let scaled = (sample * 32768.0).round();
+            if scaled >= 32767.0 {
+                i16::MAX
+            } else if scaled <= -32768.0 {
+                i16::MIN
+            } else {
+                scaled as i16
+            }
+        }
+
+        let specials = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::from_bits(0xffc0_0001),
+            f32::from_bits(0x7f80_0001),
+            f32::from_bits(0xff80_0001),
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+            f32::from_bits(0x0000_00ff),
+            f32::from_bits(0x0000_0100),
+            f32::from_bits(0x007f_ffff),
+            f32::from_bits(0x807f_ffff),
+            f32::from_bits(0x377f_ffff),
+            f32::from_bits(0xb77f_ffff),
+            f32::from_bits(0x77ff_ffff),
+            f32::from_bits(0x7800_0000),
+            f32::from_bits(0xf800_0000),
+        ];
+        for s in specials {
+            assert_eq!(sample_to_i16(s), ref_sample_to_i16(s), "bits={:#010x}", s.to_bits());
+        }
+
+        // Test every midpoint `(k + 0.5) / 32768.0` and `+-3` ULPs around it.
+        for k in -32770i32..=32770 {
+            let half = (k as f32 + 0.5) / 32768.0;
+            let bits = half.to_bits();
+            for delta in -3i32..=3 {
+                let b = bits.wrapping_add(delta as u32);
+                let s = f32::from_bits(b);
+                assert_eq!(
+                    sample_to_i16(s),
+                    ref_sample_to_i16(s),
+                    "mismatch at s={s} (bits={b:#010x})"
+                );
+            }
         }
     }
 
