@@ -1,10 +1,10 @@
-//! This module provides filters and FFT bounds for detection and repair.
+//! This module provides filters and step bounds for detection and repair.
 //! The detector uses band-pass FIR filters ([`Fir`] and 16-lane
-//! [`VectorizedFir`]) and a 1024-point FFT bound.  The repair stage uses a
-//! peaking (bell) IIR filter.
+//! [`VectorizedFir`]), a time-domain `L1` bound, and a 1024-point FFT bound.
+//! The repair stage uses a peaking (bell) IIR filter.
 //!
 //! Everything here uses portable floating-point arithmetic.  Filter design
-//! runs in `f64` once at start-up.  FIR evaluation and the FFT bound run in
+//! runs in `f64` once at start-up.  FIR evaluation and both step bounds run in
 //! `f32`, and the biquad runs in `f64` because its feedback path is sensitive
 //! to precision.
 
@@ -572,7 +572,12 @@ struct BandSlot {
     latency: usize,
 }
 
-/// Multi-band FIR bank with a shared 1024-point FFT bound.
+/// Absolute margin added to `max_l1 * 1.0001` so `f32` FIR error never exceeds the bound.
+const L1_ROUNDING_SLACK: f64 = 1e-3;
+/// Subnormal slack (`1024 * 2^-149`) so subnormal `mx * max_l1_with_margin` never underflows below a tiny peak.
+const L1_SUBNORMAL_SLACK: f32 = (FFT_LEN as f32) * f32::from_bits(1);
+
+/// Multi-band FIR bank with time-domain `L1` and 1024-point FFT bounds.
 ///
 /// Each band-pass kernel is symmetric around tap `latency = L / 2`.  That
 /// symmetry gives the causal FIR filter constant group delay `latency`.
@@ -599,6 +604,8 @@ pub struct MultiBandFir<const N: usize> {
     lead_history: usize,
     /// Largest group delay across all `N` bands (`max_b(latency_b)`), in samples.
     max_latency: usize,
+    /// Inflated `max_b sum_m |taps_b[m]|` factor for the time-domain `L1` bound.
+    max_l1_with_margin: f32,
     /// Contiguous input window of length `lead_history + step + max_latency`.
     window: Vec<f32>,
     /// Shared 1024-point FFT state.
@@ -610,11 +617,15 @@ impl<const N: usize> MultiBandFir<N> {
         assert!(step > 0);
         let mut lead_history = 0usize;
         let mut max_latency = 0usize;
+        let mut max_l1 = 0.0f64;
         let mut fft = RealFft1024::new();
 
         let bands = kernels.map(|kernel| {
             let taps_len = kernel.taps.len();
             assert!(taps_len > 0 && kernel.latency < taps_len);
+            let l1: f64 = kernel.taps.iter().map(|&t| (t as f64).abs()).sum();
+            assert!(l1.is_finite());
+            max_l1 = max_l1.max(l1);
             lead_history = lead_history.max(taps_len - 1 - kernel.latency);
             max_latency = max_latency.max(kernel.latency);
             let bound = BandFreqBound::new(&kernel.taps, &mut fft);
@@ -634,6 +645,7 @@ impl<const N: usize> MultiBandFir<N> {
             step,
             lead_history,
             max_latency,
+            max_l1_with_margin: ((max_l1 * 1.0001 + L1_ROUNDING_SLACK) as f32).next_up(),
             window: vec![0.0; window_len],
             fft,
         }
@@ -655,7 +667,7 @@ impl<const N: usize> MultiBandFir<N> {
 
     /// Shifts the window by `new_samples` (`<= step`, zero-padded at end-of-file) and returns step peaks.
     ///
-    /// Bands whose FFT upper bound does not exceed `threshold` return `0.0`.
+    /// Steps or bands whose `L1` or FFT upper bound does not exceed `threshold` return `0.0`.
     pub fn process_step(&mut self, new_samples: &[f32], threshold: f32) -> [f32; N] {
         assert!(new_samples.len() <= self.step);
         let keep = self.lead_history + self.max_latency;
@@ -664,6 +676,17 @@ impl<const N: usize> MultiBandFir<N> {
         self.window[keep + new_samples.len()..].fill(0.0);
 
         let mx = max_abs_slice(&self.window);
+        // Holder's inequality bounds `|taps . x|` by `||taps||_1 * max|x|`.
+        // `mx < FFT_MAX_SAFE_INPUT` rejects `NaN`, `+Infinity`, and huge finite `mx`.
+        let time_bound = if mx == 0.0 {
+            0.0
+        } else {
+            mx * self.max_l1_with_margin + L1_SUBNORMAL_SLACK
+        };
+        if mx < FFT_MAX_SAFE_INPUT && time_bound <= threshold {
+            return [0.0; N];
+        }
+
         let use_fft = (FFT_MIN_SAFE_INPUT..FFT_MAX_SAFE_INPUT).contains(&mx);
         if use_fft {
             self.fft.analyze(&self.window);
@@ -1163,5 +1186,102 @@ mod tests {
             .collect();
         let peaks = bank.process_step(&tiny_step, 1e-27);
         assert!(peaks[0] > 5e-27, "expected tiny step peak > 5e-27, got {}", peaks[0]);
+    }
+
+    #[test]
+    fn time_domain_l1_bound_never_skips_sign_matched_worst_case() {
+        let kernels: [BandPassKernel; 10] = crate::deesser::design_bands()
+            .into_iter()
+            .map(|d| d.kernel)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        let mut bank = MultiBandFir::<10>::new(kernels, 441);
+        let threshold = 0.1f32;
+        let mx_boundary = ((threshold - L1_SUBNORMAL_SLACK) / bank.max_l1_with_margin).next_down();
+        assert!(mx_boundary * bank.max_l1_with_margin + L1_SUBNORMAL_SLACK <= threshold);
+
+        for slot in &bank.bands {
+            let taps = slot.fir.taps();
+            let mut prev = vec![0.0f32; taps.len() - 1];
+            for (m, &tap) in taps[1..].iter().enumerate() {
+                prev[taps.len() - 2 - m] = mx_boundary.copysign(tap);
+            }
+            let sample0 = mx_boundary.copysign(taps[0]);
+            let peak = scalar_fir_step_peak(taps, &prev, &[sample0]);
+            assert!(peak <= threshold, "sign-matched peak {peak} exceeded {threshold}");
+        }
+
+        // Check `process_step` across a skipped quiet step into an unskipped loud step,
+        // plus subnormal thresholds and non-finite inputs.
+        let mut ref_firs: Vec<Fir> = bank
+            .bands
+            .iter()
+            .map(|b| Fir::new(b.fir.taps().to_vec()))
+            .collect();
+        let look = bank.max_latency();
+        let seed = vec![0.01f32; look];
+        bank.seed_lookahead(&seed);
+
+        let quiet_step = vec![0.02f32; 441];
+        assert_eq!(bank.process_step(&quiet_step, threshold), [0.0; 10]);
+
+        let loud_step: Vec<f32> = (0..441)
+            .map(|n| (0.6 * (2.0 * PI * 4226.6 * n as f64 / FS).sin()) as f32)
+            .collect();
+        let got_loud = bank.process_step(&loud_step, threshold);
+        assert!(got_loud[5] > threshold);
+        for (b, fir) in ref_firs.iter_mut().enumerate() {
+            let lat = bank.bands[b].latency;
+            let all_out: Vec<f32> = seed
+                .iter()
+                .chain(&quiet_step)
+                .chain(&loud_step)
+                .map(|&x| fir.process(x))
+                .collect();
+            let want_peak = all_out[441 + lat..882 + lat]
+                .iter()
+                .fold(0.0f32, |acc, y| acc.max(y.abs()));
+            if want_peak > threshold {
+                assert_eq!(got_loud[b].to_bits(), want_peak.to_bits(), "band {b}");
+            } else {
+                assert!(got_loud[b] == 0.0 || got_loud[b].to_bits() == want_peak.to_bits());
+            }
+        }
+
+        // Each tap multiplies `0.51` by `2^-149` and rounds to `2^-149`.
+        // Across 448 taps the output reaches `448 * 2^-149`, while `mx * max_l1_with_margin` equals `228 * 2^-149`.
+        let mut sub_bank = MultiBandFir::<1>::new(
+            [BandPassKernel {
+                taps: vec![0.51f32; 448],
+                latency: 224,
+                center_hz: 4000.0,
+                periods: 27,
+            }],
+            441,
+        );
+        sub_bank.seed_lookahead(&[f32::from_bits(1); 224]);
+        let sub_peaks = sub_bank.process_step(&[f32::from_bits(1); 441], f32::from_bits(300));
+        assert_eq!(sub_peaks[0].to_bits(), f32::from_bits(448).to_bits());
+
+        // Check zero-input and negative-threshold boundaries (`0.0` skips zero input, `-0.1` never skips).
+        bank.seed_lookahead(&[0.0; 224]);
+        assert_eq!(bank.process_step(&[0.0; 441], 0.0), [0.0; 10]);
+        assert_eq!(bank.process_step(&[0.0; 441], -0.1), [0.0; 10]);
+        bank.seed_lookahead(&[1e-6; 224]);
+        assert!(bank.process_step(&[1e-6; 441], -0.1).iter().all(|&p| p > 0.0));
+
+        // Non-finite inputs on a loud step must never take the early `0.0` return.
+        for special in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            bank.seed_lookahead(&loud_step[..look]);
+            let mut step_sp = loud_step.clone();
+            step_sp[if special.is_nan() { 430 } else { 210 }] = special;
+            let peaks = bank.process_step(&step_sp, threshold);
+            if special.is_nan() {
+                assert!(peaks[5] > threshold, "NaN caused false skip: {}", peaks[5]);
+            } else {
+                assert!(peaks.iter().all(|&p| p.is_infinite() || p.is_nan()));
+            }
+        }
     }
 }

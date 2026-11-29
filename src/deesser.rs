@@ -46,9 +46,9 @@
 //!
 //! * [`ScalarDetector`] runs ten [`crate::dsp::Fir`] filters sample by sample.
 //!   [`ScalarDeEsser`] wraps this detector to expose the reference pipeline.
-//! * [`MultiBandDetector`] screens each step with a 1024-point FFT in
-//!   [`crate::dsp::MultiBandFir`] and evaluates active bands across 16 output
-//!   lanes with [`crate::dsp::VectorizedFir`].
+//! * [`MultiBandDetector`] screens each step with time-domain `L1` and
+//!   1024-point FFT bounds in [`crate::dsp::MultiBandFir`] and evaluates active
+//!   bands across 16 output lanes with [`crate::dsp::VectorizedFir`].
 //!
 //! [`MultiBandFir`](crate::dsp::MultiBandFir) keeps its own 888-sample window
 //! and does not read [`SampleRing`] directly.  [`DeEsser::repair_group`]
