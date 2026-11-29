@@ -42,18 +42,16 @@ pub fn sample_from_i16(raw: i16) -> f32 {
 /// Inverse of [`sample_from_i16`], with clipping.
 ///
 /// `+1.0` would map to 32768, which does not fit into an `i16`, so the
-/// positive side is clamped to 32767.  Rounding is to nearest, which makes the
-/// round trip `i16 -> f32 -> i16` exact for every input value.
+/// positive side is clamped to 32767.  Rounding is half-away-from-zero, which
+/// makes the round trip `i16 -> f32 -> i16` exact for every input value.
 #[inline]
 pub fn sample_to_i16(sample: f32) -> i16 {
-    let scaled = (sample * 32768.0).round();
-    if scaled >= 32767.0 {
-        i16::MAX
-    } else if scaled <= -32768.0 {
-        i16::MIN
-    } else {
-        scaled as i16
-    }
+    // Promote `sample * 32768.0` (`f32`) to `f64` (exact for every `f32`) so
+    // `+- 0.5` never double-rounds values like `0.5 - 2^-25`; Rust's saturating
+    // `as i16` clamps out-of-range values to `i16::MIN ..= i16::MAX` and maps
+    // `NaN` to 0 without calling `libm::roundf`.
+    let d = (sample * 32768.0) as f64;
+    (d + 0.5_f64.copysign(d)) as i16
 }
 
 fn invalid_data(message: impl Into<String>) -> io::Error {
@@ -339,5 +337,57 @@ mod tests {
     fn out_of_range_samples_are_clipped() {
         assert_eq!(sample_to_i16(2.0), i16::MAX);
         assert_eq!(sample_to_i16(-2.0), i16::MIN);
+    }
+
+    #[test]
+    fn fast_sample_to_i16_matches_roundf_at_all_boundaries() {
+        fn ref_sample_to_i16(sample: f32) -> i16 {
+            let scaled = (sample * 32768.0).round();
+            if scaled >= 32767.0 {
+                i16::MAX
+            } else if scaled <= -32768.0 {
+                i16::MIN
+            } else {
+                scaled as i16
+            }
+        }
+
+        let specials = [
+            0.0f32,
+            -0.0,
+            1.0,
+            -1.0,
+            f32::NAN,
+            f32::from_bits(0xffc0_0001), // negative quiet NaN
+            f32::from_bits(0x7f80_0001), // positive signaling NaN
+            f32::from_bits(0xff80_0001), // negative signaling NaN
+            f32::INFINITY,
+            f32::NEG_INFINITY,
+            f32::MAX,
+            f32::MIN,
+            f32::MIN_POSITIVE,
+            -f32::MIN_POSITIVE,
+            f32::from_bits(1),
+            f32::from_bits(0x8000_0001),
+        ];
+        for s in specials {
+            assert_eq!(sample_to_i16(s), ref_sample_to_i16(s), "bits={:#010x}", s.to_bits());
+        }
+
+        // Check every half-integer boundary `(k + 0.5) / 32768.0` and +-3 ULPs
+        // around it (including `0x377f_ffff` -> `0.5 - 2^-25` at `k = 0`).
+        for k in -32770i32..=32770 {
+            let half = (k as f32 + 0.5) / 32768.0;
+            let bits = half.to_bits();
+            for delta in -3i32..=3 {
+                let b = bits.wrapping_add(delta as u32);
+                let s = f32::from_bits(b);
+                assert_eq!(
+                    sample_to_i16(s),
+                    ref_sample_to_i16(s),
+                    "mismatch at s={s} (bits={b:#010x})"
+                );
+            }
+        }
     }
 }
