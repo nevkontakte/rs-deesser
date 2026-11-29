@@ -52,7 +52,7 @@
 
 use std::collections::VecDeque;
 
-use crate::dsp::{design_band_pass, fir_step_peak, BandPassKernel, PeakingDesign};
+use crate::dsp::{design_band_pass, fir_step_peak, max_abs_slice, BandPassKernel, PeakingDesign};
 use crate::ring::SampleRing;
 
 // ---------------------------------------------------------------------------
@@ -90,6 +90,9 @@ const RING_CAPACITY: usize = 4 * 44_100;
 /// Number of completed steps accumulated in [`InputWindow`] before shifting
 /// old history down.
 const DET_COMPACT_STEPS: usize = 16;
+/// Conservative slack added to `max_b ||taps_b||_1` (~1.532) to exceed the
+/// worst-case 448-tap `f32` dot-product rounding error (`< 4.2e-5`) by >20x.
+const L1_ROUNDING_SLACK: f64 = 1e-3;
 
 // ---------------------------------------------------------------------------
 // Filter bank layout
@@ -319,6 +322,8 @@ pub struct DeEsser<I> {
     latency_order: [usize; BAND_COUNT],
     /// Detection threshold as a linear amplitude (10^(-20/20) = 0.1).
     threshold: f32,
+    /// `max_b sum_m |taps_b[m]| + L1_ROUNDING_SLACK` for fast quiet-step skipping.
+    max_l1_with_margin: f32,
     /// Detector block length in samples (441).
     step: u64,
     /// Crossfade length in samples (220).
@@ -328,7 +333,7 @@ pub struct DeEsser<I> {
     current_step: u64,
     /// Next position in `latency_order` (`0..BAND_COUNT`) to replay for `current_step`.
     next_order_pos: usize,
-    /// Precomputed envelope per band for `current_step`.
+    /// Precomputed envelope per band (`0.0` when proven `<= threshold`) for `current_step`.
     step_envelopes: [f32; BAND_COUNT],
 
     /// Audio that has been read but not yet handed to the sink.  The repair
@@ -362,12 +367,15 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
 
         let mut lead_history = 0usize;
         let mut max_latency = 0usize;
+        let mut max_l1 = 0.0f64;
 
         let bands: Vec<Band> = design_bands()
             .into_iter()
             .map(|design| {
                 let taps = design.kernel.taps;
                 let latency = design.kernel.latency;
+                let l1: f64 = taps.iter().map(|&t| (t as f64).abs()).sum();
+                max_l1 = max_l1.max(l1);
                 lead_history = lead_history.max(taps.len() - 1 - latency);
                 max_latency = max_latency.max(latency);
                 Band {
@@ -403,6 +411,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
             bands,
             latency_order,
             threshold,
+            max_l1_with_margin: (max_l1 + L1_ROUNDING_SLACK) as f32,
             step,
             crossfade,
             current_step: 0,
@@ -485,10 +494,18 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
     }
 
     /// Computes all ten band envelopes for `step_index` (whose window was just
-    /// prepared by `InputWindow::ensure_step`).
+    /// prepared by `InputWindow::ensure_step`), returning `0.0` for steps
+    /// proven `<= threshold` (`Band::close_step` only tests `envelope <= threshold`).
     fn compute_step_envelopes(&mut self, step_index: u64) -> [f32; BAND_COUNT] {
         let lead = self.window.lead_history;
         let seg = self.window.step_slice(step_index);
+
+        // Holder's inequality (`|taps . x| <= ||taps||_1 * max|x|`).  Ordered
+        // `<=` evaluates to `false` on `NaN` and `+Infinity`, falling through.
+        let mx = max_abs_slice(seg);
+        if mx * self.max_l1_with_margin <= self.threshold {
+            return [0.0; BAND_COUNT];
+        }
         let step_usize = self.step as usize;
         let mut envelopes = [0.0f32; BAND_COUNT];
 
@@ -1307,6 +1324,27 @@ mod tests {
                     "EOF mismatch at length={length}, sample={i}: {g} vs {w}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn time_domain_l1_bound_never_false_skips_sign_matched_worst_case() {
+        let deesser = DeEsser::new(std::iter::empty::<f32>());
+        let mx_boundary = deesser.threshold / deesser.max_l1_with_margin;
+        assert!(mx_boundary * deesser.max_l1_with_margin <= deesser.threshold);
+        assert!(mx_boundary.next_up() * deesser.max_l1_with_margin > deesser.threshold);
+        for band in &deesser.bands {
+            // Construct the exact Holder worst-case input aligned with `band.taps`.
+            let mut window = vec![0.0f32; band.taps.len()];
+            for (m, &tap) in band.taps.iter().enumerate() {
+                window[band.taps.len() - 1 - m] = mx_boundary.copysign(tap);
+            }
+            let peak = fir_step_peak(&window, &band.taps, band.taps.len() - 1, 1);
+            assert!(
+                peak <= deesser.threshold,
+                "worst-case sign-matched peak {peak} exceeded threshold {}",
+                deesser.threshold
+            );
         }
     }
 }

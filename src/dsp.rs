@@ -242,6 +242,29 @@ pub fn fir_step_peak(
     peak
 }
 
+/// Returns `max_{x in slice} |x|` (or `0.0` if empty), propagating `NaN` if any
+/// element in `slice` is `NaN`.
+///
+/// Clearing the sign bit maps finite magnitudes onto `0 .. 0x7f80_0000`,
+/// `+Infinity` onto `0x7f80_0000`, and every `NaN` strictly above `0x7f80_0000`,
+/// so unsigned integer maximum is both fast (8 independent lanes) and exact for
+/// `NaN` propagation.
+pub fn max_abs_slice(slice: &[f32]) -> f32 {
+    let mut lanes = [0u32; 8];
+    let mut chunks = slice.chunks_exact(8);
+    for chunk in &mut chunks {
+        let chunk: &[f32; 8] = chunk.try_into().unwrap();
+        for i in 0..8 {
+            lanes[i] = lanes[i].max(chunk[i].to_bits() & 0x7fff_ffff);
+        }
+    }
+    let max_bits = lanes
+        .into_iter()
+        .chain(chunks.remainder().iter().map(|x| x.to_bits() & 0x7fff_ffff))
+        .fold(0u32, u32::max);
+    f32::from_bits(max_bits)
+}
+
 // ---------------------------------------------------------------------------
 // Peaking (bell) EQ
 // ---------------------------------------------------------------------------
@@ -470,5 +493,23 @@ mod tests {
             let got_sp = fir_step_peak(&buf, &kernel.taps, lead + 10, 35);
             assert_eq!(got_sp.to_bits(), want_sp.to_bits());
         }
+    }
+
+    #[test]
+    fn max_abs_slice_handles_remainder_signed_zero_inf_and_nan() {
+        assert_eq!(max_abs_slice(&[]).to_bits(), 0.0f32.to_bits());
+        assert_eq!(max_abs_slice(&[-0.0f32; 9]).to_bits(), 0.0f32.to_bits());
+
+        // Peak in the first 8-element chunk, then move peak into the remainder.
+        let mut data = vec![0.1f32, -0.9, 0.4, -0.2, 0.7, -0.3, 0.5, -0.6, 0.2, -0.85];
+        assert_eq!(max_abs_slice(&data), 0.9);
+        data[9] = -0.95;
+        assert_eq!(max_abs_slice(&data), 0.95);
+
+        // `-Infinity` maps to `+Infinity`, and `NaN` in remainder dominates `Infinity`.
+        data[1] = f32::NEG_INFINITY;
+        assert_eq!(max_abs_slice(&data), f32::INFINITY);
+        data[9] = -f32::NAN;
+        assert!(max_abs_slice(&data).is_nan());
     }
 }
