@@ -35,6 +35,8 @@
 //! parameter set: threshold -20 dB, step 10 ms, 2500..8000 Hz, 10 bands,
 //! crossfade 5 ms, "apply changes".
 
+#![forbid(unsafe_code)]
+
 mod deesser;
 mod dsp;
 mod pipeline;

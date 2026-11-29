@@ -1,12 +1,11 @@
 //! Signal processing building blocks: a band-pass FIR used by the detector and
 //! a peaking (bell) IIR filter used by the repair stage.
 //!
-//! Everything here is plain scalar floating point arithmetic.  No SIMD, no
-//! FFT, no lookup tables: the intent is that a reader who knows what an FIR
-//! and a biquad are can follow the code line by line.  Filter design is done
-//! in `f64` (it happens once, at start-up), the sample-by-sample work is done
-//! in `f32` for the FIR and in `f64` for the biquad, whose feedback path is
-//! more sensitive to rounding.
+//! Everything here is portable floating point arithmetic (`#![forbid(unsafe_code)]`,
+//! no target-specific intrinsics).  Filter design is done in `f64` (it happens
+//! once, at start-up), FIR evaluation is done in `f32` (vectorising across
+//! consecutive outputs while keeping left-to-right tap order), and the biquad
+//! runs in `f64`, whose feedback path is more sensitive to rounding.
 
 use std::f64::consts::PI;
 
@@ -135,6 +134,7 @@ pub fn design_band_pass(sample_rate: f64, band_lo: f64, band_hi: f64) -> BandPas
 /// The history is kept in a circular buffer, so no samples are ever moved
 /// around.  Cost is one multiply-add per tap per sample; for this program that
 /// is about 2800 multiply-adds per input sample across all ten bands.
+#[cfg(test)]
 pub struct Fir {
     taps: Vec<f32>,
     history: Vec<f32>,
@@ -142,6 +142,7 @@ pub struct Fir {
     newest: usize,
 }
 
+#[cfg(test)]
 impl Fir {
     pub fn new(taps: Vec<f32>) -> Self {
         assert!(!taps.is_empty());
@@ -169,6 +170,76 @@ impl Fir {
         self.newest = if self.newest + 1 == len { 0 } else { self.newest + 1 };
         acc
     }
+}
+
+/// Computes `max_{r in 0..count} |y[first_sample_idx + r]|` where each output
+/// `y[k] = sum_{m=0}^{L-1} taps[m] * window[k - m]` is accumulated in the
+/// exact IEEE-754 `f32` left-to-right order of `Fir::process`.
+///
+/// Written in safe Rust with a fixed 16-sample output block (`4 x f32x4` on
+/// baseline SSE2 / NEON), vectorising **across consecutive output positions
+/// `r`** rather than across `m`, so every lane performs the exact same sequence
+/// of IEEE-754 multiplications and additions as the scalar filter.
+pub fn fir_step_peak(
+    window: &[f32],
+    taps: &[f32],
+    first_sample_idx: usize,
+    count: usize,
+) -> f32 {
+    let taps_len = taps.len();
+    assert!(taps_len > 0);
+    assert!(first_sample_idx >= taps_len - 1);
+    assert!(count <= window.len() && first_sample_idx <= window.len() - count);
+
+    const BLOCK: usize = 16;
+    let mut peak_lanes = [0.0f32; BLOCK];
+    let mut r = 0usize;
+
+    while r + BLOCK <= count {
+        let base = first_sample_idx + r;
+        let region = &window[base + 1 - taps_len..base + BLOCK];
+        let mut acc = [0.0f32; BLOCK];
+
+        for (&tap, win) in taps.iter().zip(region.windows(BLOCK).rev()) {
+            // Fixed-size array reference lets LLVM elide bounds checks and
+            // auto-vectorise across the 16 independent output lanes.
+            let src: &[f32; BLOCK] = win.try_into().unwrap();
+            for k in 0..BLOCK {
+                acc[k] += tap * src[k];
+            }
+        }
+
+        for k in 0..BLOCK {
+            let v = acc[k].abs();
+            if v > peak_lanes[k] {
+                peak_lanes[k] = v;
+            }
+        }
+        r += BLOCK;
+    }
+
+    let mut peak = 0.0f32;
+    for &v in &peak_lanes {
+        if v > peak {
+            peak = v;
+        }
+    }
+
+    while r < count {
+        let base = first_sample_idx + r;
+        let region = &window[base + 1 - taps_len..=base];
+        let mut acc = 0.0f32;
+        for (&tap, &sample) in taps.iter().zip(region.iter().rev()) {
+            acc += tap * sample;
+        }
+        let v = acc.abs();
+        if v > peak {
+            peak = v;
+        }
+        r += 1;
+    }
+
+    peak
 }
 
 // ---------------------------------------------------------------------------
@@ -338,5 +409,66 @@ mod tests {
             measured_db.abs() < 0.2,
             "expected no change at 500 Hz, measured {measured_db} dB"
         );
+    }
+
+    #[test]
+    fn block_step_peak_is_bit_identical_to_scalar_fir() {
+        let kernel = design_band_pass(FS, 2500.0, 2808.37);
+        let len = kernel.taps.len();
+        let latency = kernel.latency;
+        let total = 2000usize;
+        let mut signal = Vec::with_capacity(total);
+        for n in 0..total {
+            let t = n as f64 / FS;
+            let s = 0.6 * (2.0 * PI * 2650.0 * t).sin()
+                + 0.25 * (2.0 * PI * 4100.0 * t + 0.3).cos()
+                - 0.15 * (2.0 * PI * 630.0 * t).sin();
+            signal.push(s as f32);
+        }
+
+        let mut fir = Fir::new(kernel.taps.clone());
+        let mut scalar_out = Vec::with_capacity(total);
+        for &x in &signal {
+            scalar_out.push(fir.process(x));
+        }
+
+        let lead = len - 1;
+        let mut padded = vec![0.0f32; lead + total];
+        padded[lead..].copy_from_slice(&signal);
+
+        for count in [0usize, 1, 15, 16, 17, 441] {
+            let mut pos = latency;
+            while pos + count <= total {
+                let want = scalar_out[pos..pos + count]
+                    .iter()
+                    .fold(0.0f32, |acc, y| acc.max(y.abs()));
+                let got = fir_step_peak(&padded, &kernel.taps, lead + pos, count);
+                assert_eq!(got.to_bits(), want.to_bits(), "mismatch at count={count}, pos={pos}");
+                pos += count.max(113);
+            }
+        }
+
+        // Verify signed-zero, finite+NaN, all-NaN, and +-Infinity parity separately
+        // so `+Infinity` cannot mask `-0.0` or `NaN` behaviour.
+        let neg_zeros = vec![-0.0f32; lead + 35];
+        assert_eq!(fir_step_peak(&neg_zeros, &kernel.taps, lead, 35).to_bits(), 0.0f32.to_bits());
+
+        let all_nans = vec![f32::NAN; lead + 35];
+        assert_eq!(fir_step_peak(&all_nans, &kernel.taps, lead, 35).to_bits(), 0.0f32.to_bits());
+
+        for special in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut buf = padded[..lead + 64].to_vec();
+            buf[lead + 19] = special;
+            let mut fir_sp = Fir::new(kernel.taps.clone());
+            let mut want_sp = 0.0f32;
+            for (i, &x) in buf[lead..].iter().enumerate() {
+                let y = fir_sp.process(x);
+                if (10..45).contains(&i) {
+                    want_sp = want_sp.max(y.abs());
+                }
+            }
+            let got_sp = fir_step_peak(&buf, &kernel.taps, lead + 10, 35);
+            assert_eq!(got_sp.to_bits(), want_sp.to_bits());
+        }
     }
 }

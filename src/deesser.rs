@@ -39,10 +39,20 @@
 //! group is closed after `MAX_GROUP_SAMPLES`.  Nothing here scales with the
 //! length of the input: measured peak memory of the whole program is about
 //! 3 MB for a ten second file and for a ten minute file alike.
+//!
+//! # Block FIR evaluation and streaming equivalence
+//!
+//! All ten bands filter the same input stream, so recent input samples are
+//! held in one shared linear sliding window ([`InputWindow`]) and each
+//! 441-sample step peak is evaluated with [`crate::dsp::fir_step_peak`], which
+//! vectorises across 16 consecutive output positions while keeping the exact
+//! IEEE-754 `f32` left-to-right tap accumulation order.  Step completions are
+//! replayed in ascending `(latency, band_index)` order so event grouping and
+//! `safe_limit` transitions stay identical to sample-by-sample filtering.
 
 use std::collections::VecDeque;
 
-use crate::dsp::{design_band_pass, BandPassKernel, Fir, PeakingDesign};
+use crate::dsp::{design_band_pass, fir_step_peak, BandPassKernel, PeakingDesign};
 use crate::ring::SampleRing;
 
 // ---------------------------------------------------------------------------
@@ -74,8 +84,12 @@ const MAX_RUN_STEPS: u32 = 100;
 /// Longest chain of overlapping events that is repaired as one unit (2 s).
 const MAX_GROUP_SAMPLES: u64 = 2 * 44_100;
 /// Ring buffer capacity (4 s).  It must exceed `MAX_GROUP_SAMPLES` plus the
-/// detector look-ahead by a comfortable margin; see the assertion in `next`.
+/// detector look-ahead by a comfortable margin; see the assertion in
+/// `push_ring_up_to`.
 const RING_CAPACITY: usize = 4 * 44_100;
+/// Number of completed steps accumulated in [`InputWindow`] before shifting
+/// old history down.
+const DET_COMPACT_STEPS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Filter bank layout
@@ -152,74 +166,22 @@ struct Event {
 
 /// Everything that belongs to one sub band.
 struct Band {
-    fir: Fir,
-    /// Group delay of `fir`, in samples.
+    taps: Vec<f32>,
+    /// Group delay of `taps`, in samples (`taps.len() / 2`).
     latency: usize,
     /// Peaking EQ parameters used to repair this band.
     eq: PeakingDesign,
 
     // --- detection state ---
-    /// Filtered samples still to be discarded: the first `latency` outputs of
-    /// the FIR describe input positions before the start of the file.
-    warmup: usize,
-    /// Peak magnitude within the step currently being accumulated.
-    peak: f32,
-    /// Samples accumulated into the current step.
-    filled: u64,
     /// Number of steps completed by this band so far.
     steps_done: u64,
     /// Run of loud steps currently open, if any.
     run: Option<Run>,
 }
 
-/// Result of feeding one filtered sample to a band.
-struct BandUpdate {
-    /// A step boundary was crossed, so `steps_done` changed.
-    step_closed: bool,
-    /// A run ended with this step.
-    finished_run: Option<Run>,
-}
-
 impl Band {
-    /// Consumes one output sample of the band-pass filter.
-    ///
-    /// `sample` is the FIR output for input position `n`; because the kernel is
-    /// symmetric it actually describes input position `n - latency`, which is
-    /// why the first `latency` outputs are dropped.  From then on every output
-    /// corresponds to exactly one input position, so counting them is the same
-    /// as tracking the position in the file.
-    fn accept(&mut self, sample: f32, step: u64, threshold: f32) -> BandUpdate {
-        if self.warmup > 0 {
-            self.warmup -= 1;
-            return BandUpdate {
-                step_closed: false,
-                finished_run: None,
-            };
-        }
-
-        self.peak = self.peak.max(sample.abs());
-        self.filled += 1;
-        if self.filled < step {
-            return BandUpdate {
-                step_closed: false,
-                finished_run: None,
-            };
-        }
-
-        // The step is complete: this is one envelope value.
-        let envelope = self.peak;
-        self.peak = 0.0;
-        self.filled = 0;
-        let index = self.steps_done;
-        self.steps_done += 1;
-
-        BandUpdate {
-            step_closed: true,
-            finished_run: self.close_step(index, envelope, threshold),
-        }
-    }
-
     /// Threshold comparison and run bookkeeping for one envelope value.
+    #[inline]
     fn close_step(&mut self, index: u64, envelope: f32, threshold: f32) -> Option<Run> {
         if envelope <= threshold {
             // Quiet step: whatever run was open ends here.
@@ -250,22 +212,124 @@ impl Band {
     }
 }
 
+/// Shared linear sliding window of recent input samples used by all ten band
+/// detectors.
+///
+/// Because each band-pass kernel is symmetric, its output at index `n`
+/// describes input position `n - latency` (the first `latency` outputs are
+/// warm-up).  Real input sample `x[idx]` is stored at
+/// `buf[(idx + lead_history) - base_step * step]`, preceded by `lead_history`
+/// leading zeros at the start of the stream and followed by zero padding once
+/// `inner` reaches EOF.
+struct InputWindow<I> {
+    inner: I,
+    buf: Vec<f32>,
+    base_step: u64,
+    step: usize,
+    lead_history: usize,
+    step_window_len: usize,
+    total_read: u64,
+    eof_seen: bool,
+}
+
+impl<I: Iterator<Item = f32>> InputWindow<I> {
+    fn new(inner: I, step: usize, lead_history: usize, max_latency: usize) -> Self {
+        let step_window_len = lead_history + step + max_latency;
+        let mut buf = Vec::with_capacity(DET_COMPACT_STEPS * step + step_window_len);
+        buf.resize(lead_history, 0.0);
+        InputWindow {
+            inner,
+            buf,
+            base_step: 0,
+            step,
+            lead_history,
+            step_window_len,
+            total_read: 0,
+            eof_seen: false,
+        }
+    }
+
+    /// Ensures `buf` holds the full `step_window_len` window for `step_index`
+    /// (compacting old history every `DET_COMPACT_STEPS` steps) and returns
+    /// that window slice.
+    fn ensure_step(&mut self, step_index: u64) -> &[f32] {
+        let mut local_step = (step_index - self.base_step) as usize;
+        if local_step >= DET_COMPACT_STEPS {
+            let drop_samples = local_step * self.step;
+            let new_len = self.buf.len() - drop_samples;
+            self.buf.copy_within(drop_samples.., 0);
+            self.buf.truncate(new_len);
+            self.base_step = step_index;
+            local_step = 0;
+        }
+
+        let offset = local_step * self.step;
+        let target_len = offset + self.step_window_len;
+        let old_len = self.buf.len();
+        if old_len < target_len {
+            self.buf.resize(target_len, 0.0);
+            if !self.eof_seen {
+                for slot in &mut self.buf[old_len..target_len] {
+                    match self.inner.next() {
+                        Some(sample) => {
+                            *slot = sample;
+                            self.total_read += 1;
+                        }
+                        None => {
+                            self.eof_seen = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        &self.buf[offset..target_len]
+    }
+
+    #[inline]
+    fn step_slice(&self, step_index: u64) -> &[f32] {
+        let offset = (step_index - self.base_step) as usize * self.step;
+        &self.buf[offset..offset + self.step_window_len]
+    }
+
+    /// Returns the slice of real input samples `start..end` (`<= total_read`).
+    #[inline]
+    fn real_samples(&self, start: u64, end: u64) -> &[f32] {
+        let base_sample = self.base_step * self.step as u64;
+        debug_assert!(start <= end && end <= self.total_read);
+        debug_assert!(start + self.lead_history as u64 >= base_sample);
+        let offset = (start + self.lead_history as u64 - base_sample) as usize;
+        let len = (end - start) as usize;
+        &self.buf[offset..offset + len]
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The filter
 // ---------------------------------------------------------------------------
 
 /// De-esser as an iterator adapter.  See the module documentation.
 pub struct DeEsser<I> {
-    /// Upstream source of samples.
-    inner: I,
+    /// Sliding window over the upstream sample iterator.
+    window: InputWindow<I>,
 
     bands: Vec<Band>,
+    /// Band indices sorted by `(latency, band_index)` so step completions are
+    /// replayed in the exact sample order of sample-by-sample filtering.
+    latency_order: [usize; BAND_COUNT],
     /// Detection threshold as a linear amplitude (10^(-20/20) = 0.1).
     threshold: f32,
     /// Detector block length in samples (441).
     step: u64,
     /// Crossfade length in samples (220).
     crossfade: u64,
+
+    /// Step currently being replayed through the 10 band checkpoints.
+    current_step: u64,
+    /// Next position in `latency_order` (`0..BAND_COUNT`) to replay for `current_step`.
+    next_order_pos: usize,
+    /// Precomputed envelope per band for `current_step`.
+    step_envelopes: [f32; BAND_COUNT],
 
     /// Audio that has been read but not yet handed to the sink.  The repair
     /// stage writes its corrections directly into this buffer.
@@ -296,36 +360,54 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
         let crossfade = (SAMPLE_RATE * CROSSFADE_MS / 1000.0).round() as u64;
         let threshold = 10f64.powf(THRESHOLD_DB / 20.0) as f32;
 
-        let bands = design_bands()
+        let mut lead_history = 0usize;
+        let mut max_latency = 0usize;
+
+        let bands: Vec<Band> = design_bands()
             .into_iter()
             .map(|design| {
+                let taps = design.kernel.taps;
                 let latency = design.kernel.latency;
+                lead_history = lead_history.max(taps.len() - 1 - latency);
+                max_latency = max_latency.max(latency);
                 Band {
-                    fir: Fir::new(design.kernel.taps),
+                    taps,
                     latency,
                     eq: PeakingDesign::new(
                         SAMPLE_RATE,
                         design.eq_center_hz,
                         design.eq_bandwidth_octaves,
                     ),
-                    warmup: latency,
-                    peak: 0.0,
-                    filled: 0,
                     steps_done: 0,
                     run: None,
                 }
             })
             .collect();
 
+        let mut latency_order = [0usize; BAND_COUNT];
+        for (i, slot) in latency_order.iter_mut().enumerate() {
+            *slot = i;
+        }
+        latency_order.sort_by_key(|&b| (bands[b].latency, b));
+
+        let step_usize = step as usize;
+        // Ensures every band finishes step `s` (`(s + 1) * step + latency_b`)
+        // strictly before any band finishes step `s + 1`.
+        assert!(max_latency < step_usize);
+
         // Longest excerpt the repair stage can ever be asked to filter.
         let max_excerpt = (MAX_RUN_STEPS as u64 * step + 2 * crossfade) as usize;
 
         DeEsser {
-            inner,
+            window: InputWindow::new(inner, step_usize, lead_history, max_latency),
             bands,
+            latency_order,
             threshold,
             step,
             crossfade,
+            current_step: 0,
+            next_order_pos: 0,
+            step_envelopes: [0.0; BAND_COUNT],
             ring: SampleRing::new(RING_CAPACITY),
             emit_index: 0,
             events: VecDeque::new(),
@@ -340,32 +422,102 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
 
     // -- detection ---------------------------------------------------------
 
-    /// Stores one input sample and runs it through all band detectors.
-    fn push_input(&mut self, sample: f32) {
-        self.ring.push(sample);
-
-        let (step, threshold) = (self.step, self.threshold);
-        // A run can only finish at a step boundary, so at most one run per
-        // band can finish per input sample.
-        let mut finished: [Option<Run>; BAND_COUNT] = [None; BAND_COUNT];
-        let mut any_step_closed = false;
-
-        for (index, band) in self.bands.iter_mut().enumerate() {
-            let filtered = band.fir.process(sample);
-            let update = band.accept(filtered, step, threshold);
-            any_step_closed |= update.step_closed;
-            finished[index] = update.finished_run;
+    /// Advances to the next band-step checkpoint, or finishes the stream if
+    /// EOF arrives before that checkpoint.
+    fn advance_to_next_checkpoint(&mut self) {
+        if self.next_order_pos == 0 {
+            self.window.ensure_step(self.current_step);
+            if self.window.eof_seen
+                && (self.current_step + 1) * self.step > self.window.total_read
+            {
+                // Fewer than `step` real samples remain at the tail of the
+                // file, so no further step can complete even after zero-padding.
+                self.push_ring_up_to(self.window.total_read);
+                self.finish_stream();
+                return;
+            }
+            self.step_envelopes = self.compute_step_envelopes(self.current_step);
         }
 
-        for (band_index, run) in finished.iter().enumerate() {
+        let first_band = self.latency_order[self.next_order_pos];
+        let checkpoint_latency = self.bands[first_band].latency;
+        let target_write = (self.current_step + 1) * self.step + checkpoint_latency as u64;
+
+        if self.window.eof_seen && target_write > self.window.total_read {
+            // Upstream ended inside the filter look-ahead for `current_step`:
+            // push the remaining real samples and flush via zero-padding.
+            self.push_ring_up_to(self.window.total_read);
+            self.finish_stream();
+            return;
+        }
+
+        self.push_ring_up_to(target_write);
+
+        // Close `current_step` for every band sharing this exact latency, in
+        // ascending band index order.
+        let step_index = self.current_step;
+        let threshold = self.threshold;
+        let mut finished: [Option<Run>; BAND_COUNT] = [None; BAND_COUNT];
+
+        while self.next_order_pos < BAND_COUNT {
+            let b = self.latency_order[self.next_order_pos];
+            if self.bands[b].latency != checkpoint_latency {
+                break;
+            }
+            self.bands[b].steps_done = step_index + 1;
+            finished[b] = self.bands[b].close_step(step_index, self.step_envelopes[b], threshold);
+            self.next_order_pos += 1;
+        }
+
+        for (band_index, run) in finished.into_iter().enumerate() {
             if let Some(run) = run {
-                self.record_click(band_index, *run);
+                self.record_click(band_index, run);
             }
         }
 
-        // Nothing downstream can change unless a step boundary was crossed.
-        if any_step_closed {
-            self.advance_grouping();
+        if self.next_order_pos == BAND_COUNT {
+            self.current_step += 1;
+            self.next_order_pos = 0;
+        }
+
+        // A step boundary was just crossed, so events/groups may now be final.
+        self.advance_grouping();
+    }
+
+    /// Computes all ten band envelopes for `step_index` (whose window was just
+    /// prepared by `InputWindow::ensure_step`).
+    fn compute_step_envelopes(&mut self, step_index: u64) -> [f32; BAND_COUNT] {
+        let lead = self.window.lead_history;
+        let seg = self.window.step_slice(step_index);
+        let step_usize = self.step as usize;
+        let mut envelopes = [0.0f32; BAND_COUNT];
+
+        for (b, band) in self.bands.iter().enumerate() {
+            envelopes[b] = fir_step_peak(seg, &band.taps, lead + band.latency, step_usize);
+        }
+
+        envelopes
+    }
+
+    /// Pushes real input samples already buffered in `self.window` into
+    /// `self.ring` up to absolute index `target_write`.
+    fn push_ring_up_to(&mut self, target_write: u64) {
+        let current_write = self.ring.write_index();
+        if target_write <= current_write {
+            return;
+        }
+        // The ring must never overwrite a sample that has not been emitted yet.
+        // The distance between the write position and the output position is
+        // bounded by the detector look-ahead plus MAX_GROUP_SAMPLES, which is
+        // well below RING_CAPACITY; if this ever fires, those limits and the
+        // capacity have drifted apart.
+        assert!(
+            target_write - self.emit_index <= self.ring.capacity() as u64,
+            "ring buffer overflow: look-ahead exceeded RING_CAPACITY"
+        );
+
+        for &sample in self.window.real_samples(current_write, target_write) {
+            self.ring.push(sample);
         }
     }
 
@@ -580,24 +732,36 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
         limit.min(self.ring.write_index())
     }
 
-    /// Called once the upstream iterator is exhausted.
+    /// Called once the upstream iterator is exhausted and all real input
+    /// samples are in `ring`.
     fn finish_stream(&mut self) {
         // The band-pass filters still hold `latency` samples worth of signal.
-        // Feeding zeros flushes them, which analyses the tail of the file
+        // Because `InputWindow` pads past EOF with zeros, `step_envelopes` for
+        // the last full step (`total_steps - 1`) already reflects feeding
+        // `latency` zeros into each filter, analysing the tail of the file
         // exactly as if the signal continued with silence.
-        let (step, threshold) = (self.step, self.threshold);
-        for index in 0..self.bands.len() {
-            for _ in 0..self.bands[index].latency {
-                let value = self.bands[index].fir.process(0.0);
-                let update = self.bands[index].accept(value, step, threshold);
-                if let Some(run) = update.finished_run {
-                    self.record_click(index, run);
+        let total_steps = self.window.total_read / self.step;
+        let threshold = self.threshold;
+
+        if self.current_step < total_steps {
+            debug_assert_eq!(self.current_step + 1, total_steps);
+            let step_index = self.current_step;
+            for index in 0..BAND_COUNT {
+                if self.bands[index].steps_done < total_steps {
+                    self.bands[index].steps_done = total_steps;
+                    if let Some(run) = self.bands[index].close_step(
+                        step_index,
+                        self.step_envelopes[index],
+                        threshold,
+                    ) {
+                        self.record_click(index, run);
+                    }
                 }
             }
         }
 
         // Close runs that are still open at the end of the file.
-        for index in 0..self.bands.len() {
+        for index in 0..BAND_COUNT {
             if let Some(run) = self.bands[index].run.take() {
                 self.record_click(index, run);
             }
@@ -627,26 +791,11 @@ impl<I: Iterator<Item = f32>> Iterator for DeEsser<I> {
                 return Some(sample);
             }
 
-            // 2. Nothing is ready: pull more input, or finish up.
+            // 2. Nothing is ready: advance to the next band-step checkpoint.
             if self.input_done {
                 return None;
             }
-            match self.inner.next() {
-                Some(sample) => {
-                    // The ring must never overwrite a sample that has not been
-                    // emitted yet.  The distance between the write position
-                    // and the output position is bounded by the detector
-                    // look-ahead plus MAX_GROUP_SAMPLES, which is well below
-                    // RING_CAPACITY; if this ever fires, those limits and the
-                    // capacity have drifted apart.
-                    assert!(
-                        self.ring.write_index() - self.emit_index < self.ring.capacity() as u64,
-                        "ring buffer overflow: look-ahead exceeded RING_CAPACITY"
-                    );
-                    self.push_input(sample);
-                }
-                None => self.finish_stream(),
-            }
+            self.advance_to_next_checkpoint();
         }
     }
 }
@@ -846,5 +995,318 @@ mod tests {
         // ... and the silence around it is untouched.
         assert_eq!(&output[..19_000], &input[..19_000]);
         assert_eq!(&output[26_000..], &input[26_000..]);
+    }
+
+    /// Baseline sample-by-sample reference implementation using [`crate::dsp::Fir`],
+    /// matching the original pre-optimisation streaming order (including
+    /// staggered per-band latencies and zero-padded EOF tail flushing).
+    fn reference_deesser_sample_by_sample(input: &[f32]) -> Vec<f32> {
+        use crate::dsp::Fir;
+
+        struct RefBand {
+            fir: Fir,
+            latency: usize,
+            eq: PeakingDesign,
+            warmup: usize,
+            peak: f32,
+            filled: u64,
+            steps_done: u64,
+            run: Option<Run>,
+        }
+
+        impl RefBand {
+            fn close_step(&mut self, index: u64, envelope: f32, threshold: f32) -> Option<Run> {
+                if envelope <= threshold {
+                    return self.run.take();
+                }
+                match &mut self.run {
+                    None => {
+                        self.run = Some(Run {
+                            start_step: index,
+                            steps: 1,
+                            peak: envelope,
+                        });
+                    }
+                    Some(run) => {
+                        run.steps += 1;
+                        run.peak = run.peak.max(envelope);
+                    }
+                }
+                if self.run.is_some_and(|run| run.steps >= MAX_RUN_STEPS) {
+                    return self.run.take();
+                }
+                None
+            }
+
+            fn accept(&mut self, sample: f32, step: u64, threshold: f32) -> (bool, Option<Run>) {
+                if self.warmup > 0 {
+                    self.warmup -= 1;
+                    return (false, None);
+                }
+                self.peak = self.peak.max(sample.abs());
+                self.filled += 1;
+                if self.filled < step {
+                    return (false, None);
+                }
+                let envelope = self.peak;
+                self.peak = 0.0;
+                self.filled = 0;
+                let index = self.steps_done;
+                self.steps_done += 1;
+                (true, self.close_step(index, envelope, threshold))
+            }
+        }
+
+        let step = (SAMPLE_RATE * STEP_MS / 1000.0).floor() as u64;
+        let crossfade = (SAMPLE_RATE * CROSSFADE_MS / 1000.0).round() as u64;
+        let threshold = 10f64.powf(THRESHOLD_DB / 20.0) as f32;
+        let mut bands: Vec<RefBand> = design_bands()
+            .into_iter()
+            .map(|d| RefBand {
+                latency: d.kernel.latency,
+                warmup: d.kernel.latency,
+                fir: Fir::new(d.kernel.taps),
+                eq: PeakingDesign::new(SAMPLE_RATE, d.eq_center_hz, d.eq_bandwidth_octaves),
+                peak: 0.0,
+                filled: 0,
+                steps_done: 0,
+                run: None,
+            })
+            .collect();
+        let mut events: VecDeque<Event> = VecDeque::new();
+        let mut group: Vec<Event> = Vec::new();
+        let mut group_start = 0u64;
+        let mut group_end = 0u64;
+        let mut samples = input.to_vec();
+
+        let record_click = |events: &mut VecDeque<Event>, band_index: usize, run: Run| {
+            let ratio = run.peak / threshold;
+            let mut pos = events.len();
+            while pos > 0 && events[pos - 1].start_step > run.start_step {
+                pos -= 1;
+            }
+            if pos > 0 && events[pos - 1].start_step == run.start_step {
+                events[pos - 1].steps = events[pos - 1].steps.max(run.steps);
+                events[pos - 1].ratios[band_index] = events[pos - 1].ratios[band_index].max(ratio);
+            } else {
+                let mut ev = Event {
+                    start_step: run.start_step,
+                    steps: run.steps,
+                    ratios: [0.0; BAND_COUNT],
+                };
+                ev.ratios[band_index] = ratio;
+                events.insert(pos, ev);
+            }
+        };
+
+        let repair_group =
+            |samples: &mut [f32], bands: &[RefBand], group: &mut Vec<Event>, written: usize| {
+                for ev in group.iter() {
+                    let start_sample = ev.start_step * step;
+                    let start = start_sample.saturating_sub(crossfade) as usize;
+                    let end = ((start_sample + ev.steps as u64 * step + crossfade) as usize)
+                        .min(written);
+                    if end <= start {
+                        continue;
+                    }
+                    let excerpt = samples[start..end].to_vec();
+                    let mut filtered = excerpt.clone();
+                    for (b, band) in bands.iter().enumerate() {
+                        let ratio = ev.ratios[b];
+                        if ratio > 0.0 {
+                            let gain_db = -20.0 * (ratio as f64).log10();
+                            band.eq.biquad(gain_db).process_in_place(&mut filtered);
+                        }
+                    }
+                    let len = end - start;
+                    for off in 0..len {
+                        let fade = if crossfade == 0 || len <= 2 * crossfade as usize {
+                            1.0
+                        } else if off <= crossfade as usize {
+                            off as f32 / crossfade as f32
+                        } else if off >= len - crossfade as usize {
+                            (len - off) as f32 / crossfade as f32
+                        } else {
+                            1.0
+                        };
+                        samples[start + off] += (filtered[off] - excerpt[off]) * fade;
+                    }
+                }
+                group.clear();
+            };
+
+        let add_event_to_group = |samples: &mut [f32],
+                                  bands: &[RefBand],
+                                  group: &mut Vec<Event>,
+                                  group_start: &mut u64,
+                                  group_end: &mut u64,
+                                  ev: Event,
+                                  written: usize| {
+            let start_sample = ev.start_step * step;
+            let s = start_sample.saturating_sub(crossfade);
+            let e = start_sample + ev.steps as u64 * step + crossfade;
+            if group.is_empty() {
+                *group_start = s;
+                *group_end = e;
+                group.push(ev);
+            } else if s < *group_end && (*group_end).max(e) - *group_start <= MAX_GROUP_SAMPLES {
+                *group_end = (*group_end).max(e);
+                group.push(ev);
+            } else {
+                repair_group(samples, bands, group, written);
+                *group_start = s;
+                *group_end = e;
+                group.push(ev);
+            }
+        };
+
+        let advance_grouping = |samples: &mut [f32],
+                                bands: &[RefBand],
+                                events: &mut VecDeque<Event>,
+                                group: &mut Vec<Event>,
+                                group_start: &mut u64,
+                                group_end: &mut u64,
+                                written: usize| {
+            loop {
+                let Some(&ev) = events.front() else { break };
+                let done = bands.iter().map(|b| b.steps_done).min().unwrap_or(0);
+                if done <= ev.start_step
+                    || bands
+                        .iter()
+                        .any(|b| b.run.is_some_and(|r| r.start_step == ev.start_step))
+                {
+                    break;
+                }
+                events.pop_front();
+                add_event_to_group(samples, bands, group, group_start, group_end, ev, written);
+            }
+            if !group.is_empty() {
+                let mut earliest = bands.iter().map(|b| b.steps_done).min().unwrap_or(0) * step;
+                for b in bands {
+                    if let Some(r) = b.run {
+                        earliest = earliest.min(r.start_step * step);
+                    }
+                }
+                if let Some(ev) = events.front() {
+                    earliest = earliest.min(ev.start_step * step);
+                }
+                if earliest.saturating_sub(crossfade) >= *group_end {
+                    repair_group(samples, bands, group, written);
+                }
+            }
+        };
+
+        for (i, &sample) in input.iter().enumerate() {
+            let mut finished = [None; BAND_COUNT];
+            let mut closed = false;
+            for (b, band) in bands.iter_mut().enumerate() {
+                let y = band.fir.process(sample);
+                let (sc, run) = band.accept(y, step, threshold);
+                closed |= sc;
+                finished[b] = run;
+            }
+            for (b, run) in finished.into_iter().enumerate() {
+                if let Some(run) = run {
+                    record_click(&mut events, b, run);
+                }
+            }
+            if closed {
+                advance_grouping(
+                    &mut samples,
+                    &bands,
+                    &mut events,
+                    &mut group,
+                    &mut group_start,
+                    &mut group_end,
+                    i + 1,
+                );
+            }
+        }
+
+        for b in 0..BAND_COUNT {
+            for _ in 0..bands[b].latency {
+                let y = bands[b].fir.process(0.0);
+                if let (_, Some(run)) = bands[b].accept(y, step, threshold) {
+                    record_click(&mut events, b, run);
+                }
+            }
+        }
+        for b in 0..BAND_COUNT {
+            if let Some(run) = bands[b].run.take() {
+                record_click(&mut events, b, run);
+            }
+        }
+        while let Some(ev) = events.pop_front() {
+            add_event_to_group(
+                &mut samples,
+                &bands,
+                &mut group,
+                &mut group_start,
+                &mut group_end,
+                ev,
+                input.len(),
+            );
+        }
+        if !group.is_empty() {
+            repair_group(&mut samples, &bands, &mut group, input.len());
+        }
+        samples
+    }
+
+    #[test]
+    fn matches_sample_by_sample_reference_bit_for_bit() {
+        // Multi-band sibilant + low-frequency signal spanning >27 steps so
+        // `DET_COMPACT_STEPS` compaction and staggered band checkpoints fire.
+        let total = 12_000usize;
+        let mut input = vec![0.0f32; total];
+        for (n, slot) in input.iter_mut().enumerate() {
+            let t = n as f64 / SAMPLE_RATE;
+            if (4_500..6_000).contains(&n) {
+                // Truly quiet gap (`<= 0.02`, below time-domain L1 cutoff) to
+                // exercise run closing across quiet steps.
+                *slot = (0.015 * (2.0 * PI * 4226.6 * t).sin()) as f32;
+            } else {
+                let env = if (1_000..4_500).contains(&n) || (6_000..9_800).contains(&n) {
+                    0.55
+                } else {
+                    0.02
+                };
+                *slot = (env
+                    * ((2.0 * PI * 2700.0 * t).sin()
+                        + 0.7 * (2.0 * PI * 4226.6 * t).cos()
+                        + 0.5 * (2.0 * PI * 7500.0 * t).sin())
+                    + 0.12 * (2.0 * PI * 350.0 * t).sin()) as f32;
+            }
+        }
+
+        let got: Vec<f32> = input.iter().copied().deesser().collect();
+        let want = reference_deesser_sample_by_sample(&input);
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "sample mismatch at index {i}: {g} vs {w}");
+        }
+    }
+
+    #[test]
+    fn tail_sibilant_at_eof_matches_reference_across_checkpoint_boundaries() {
+        // Exercises `finish_stream` when a loud sibilant extends right up to
+        // EOF across sub-latency, sub-step, mid-checkpoint, and post-checkpoint
+        // lengths (`78..=224` are the minimum and maximum band latencies).
+        for length in [0usize, 1, 78, 100, 224, 440, 441, 519, 541, 665, 666, 1000] {
+            let mut input = sine(BAND5_CENTER_HZ, 0.55, length);
+            for (n, s) in input.iter_mut().enumerate() {
+                *s += (0.45 * (2.0 * PI * 7548.0 * n as f64 / SAMPLE_RATE).sin()) as f32;
+            }
+            let got: Vec<f32> = input.iter().copied().deesser().collect();
+            let want = reference_deesser_sample_by_sample(&input);
+            assert_eq!(got.len(), want.len(), "length={length}");
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "EOF mismatch at length={length}, sample={i}: {g} vs {w}"
+                );
+            }
+        }
     }
 }
