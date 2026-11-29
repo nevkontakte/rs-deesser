@@ -39,10 +39,26 @@
 //! group is closed after `MAX_GROUP_SAMPLES`.  Nothing here scales with the
 //! length of the input: measured peak memory of the whole program is about
 //! 3 MB for a ten second file and for a ten minute file alike.
+//!
+//! # Detector implementations
+//!
+//! [`DeEsser`] delegates band-pass step measurement to a [`BandDetector`]:
+//!
+//! * [`ScalarDetector`] runs ten [`crate::dsp::Fir`] filters sample by sample.
+//!   [`ScalarDeEsser`] wraps this detector to expose the reference pipeline.
+//! * [`MultiBandDetector`] evaluates steps across 16 output lanes per band in
+//!   [`crate::dsp::MultiBandFir`] with [`crate::dsp::VectorizedFir`].
+//!
+//! [`MultiBandFir`](crate::dsp::MultiBandFir) keeps its own 888-sample window
+//! and does not read [`SampleRing`] directly.  [`DeEsser::repair_group`]
+//! writes into [`SampleRing`] up to `S * step - crossfade` (`S * 441 - 220`).
+//! Band `0` (`448` taps, group delay `224`) reads unmodified input back to
+//! `S * 441 - 223`.  Separate filter history prevents repair feedback and
+//! keeps boundary zero-pad values out of the output ring.
 
 use std::collections::VecDeque;
 
-use crate::dsp::{design_band_pass, BandPassKernel, Fir, PeakingDesign};
+use crate::dsp::{design_band_pass, BandPassKernel, Fir, MultiBandFir, PeakingDesign};
 use crate::ring::SampleRing;
 
 // ---------------------------------------------------------------------------
@@ -73,8 +89,8 @@ const CROSSFADE_MS: f64 = 5.0;
 const MAX_RUN_STEPS: u32 = 100;
 /// Longest chain of overlapping events that is repaired as one unit (2 s).
 const MAX_GROUP_SAMPLES: u64 = 2 * 44_100;
-/// Ring buffer capacity (4 s).  It must exceed `MAX_GROUP_SAMPLES` plus the
-/// detector look-ahead by a comfortable margin; see the assertion in `next`.
+/// Ring buffer capacity (4 s).  Detector look-ahead plus `MAX_GROUP_SAMPLES`
+/// stays well below this limit.  Each ring write checks this invariant.
 const RING_CAPACITY: usize = 4 * 44_100;
 
 // ---------------------------------------------------------------------------
@@ -150,75 +166,17 @@ struct Event {
     ratios: [f32; BAND_COUNT],
 }
 
-/// Everything that belongs to one sub band.
+/// Run state and repair EQ parameters for one sub-band inside [`DeEsser`].
 struct Band {
-    fir: Fir,
-    /// Group delay of `fir`, in samples.
-    latency: usize,
     /// Peaking EQ parameters used to repair this band.
     eq: PeakingDesign,
-
-    // --- detection state ---
-    /// Filtered samples still to be discarded: the first `latency` outputs of
-    /// the FIR describe input positions before the start of the file.
-    warmup: usize,
-    /// Peak magnitude within the step currently being accumulated.
-    peak: f32,
-    /// Samples accumulated into the current step.
-    filled: u64,
     /// Number of steps completed by this band so far.
     steps_done: u64,
     /// Run of loud steps currently open, if any.
     run: Option<Run>,
 }
 
-/// Result of feeding one filtered sample to a band.
-struct BandUpdate {
-    /// A step boundary was crossed, so `steps_done` changed.
-    step_closed: bool,
-    /// A run ended with this step.
-    finished_run: Option<Run>,
-}
-
 impl Band {
-    /// Consumes one output sample of the band-pass filter.
-    ///
-    /// `sample` is the FIR output for input position `n`; because the kernel is
-    /// symmetric it actually describes input position `n - latency`, which is
-    /// why the first `latency` outputs are dropped.  From then on every output
-    /// corresponds to exactly one input position, so counting them is the same
-    /// as tracking the position in the file.
-    fn accept(&mut self, sample: f32, step: u64, threshold: f32) -> BandUpdate {
-        if self.warmup > 0 {
-            self.warmup -= 1;
-            return BandUpdate {
-                step_closed: false,
-                finished_run: None,
-            };
-        }
-
-        self.peak = self.peak.max(sample.abs());
-        self.filled += 1;
-        if self.filled < step {
-            return BandUpdate {
-                step_closed: false,
-                finished_run: None,
-            };
-        }
-
-        // The step is complete: this is one envelope value.
-        let envelope = self.peak;
-        self.peak = 0.0;
-        self.filled = 0;
-        let index = self.steps_done;
-        self.steps_done += 1;
-
-        BandUpdate {
-            step_closed: true,
-            finished_run: self.close_step(index, envelope, threshold),
-        }
-    }
-
     /// Threshold comparison and run bookkeeping for one envelope value.
     fn close_step(&mut self, index: u64, envelope: f32, threshold: f32) -> Option<Run> {
         if envelope <= threshold {
@@ -251,14 +209,327 @@ impl Band {
 }
 
 // ---------------------------------------------------------------------------
+// Band-pass step detectors
+// ---------------------------------------------------------------------------
+
+/// Strategy that reads upstream samples into [`SampleRing`] and emits per-band step peaks.
+pub trait BandDetector<I> {
+    /// Reads the next input quantum into `ring` and passes completed `(band, step, peak)` tuples to `on_step`.
+    ///
+    /// Returns `false` when `inner` reaches end-of-file before the next step boundary.
+    fn advance(
+        &mut self,
+        inner: &mut I,
+        ring: &mut SampleRing,
+        emit_index: u64,
+        on_step: impl FnMut(usize, u64, f32),
+    ) -> bool;
+
+    /// Flushes all group delays at end-of-file and emits any completed step peaks.
+    fn flush_eof(&mut self, total_samples: u64, on_step: impl FnMut(usize, u64, f32));
+}
+
+/// Per-band state for the sample-by-sample [`ScalarDetector`].
+struct ScalarBand {
+    /// Band-pass FIR filter for this sub-band.
+    fir: Fir,
+    /// Group delay of `fir` in samples (`taps.len() / 2`).
+    latency: usize,
+    /// Filtered samples before sample `0` that `accept` still discards.
+    warmup: usize,
+    /// Largest `|y|` seen in the active step.
+    peak: f32,
+    /// Number of post-warmup samples accumulated into the current step.
+    filled: u64,
+    /// Number of steps completed by this band so far.
+    steps_done: u64,
+}
+
+impl ScalarBand {
+    /// Consumes one output sample of `self.fir` and returns `Some((step_index, peak))` when a step completes.
+    ///
+    /// `sample` is the FIR output at index `n`.  Because the kernel is symmetric
+    /// around tap `latency`, `sample` describes input position `n - latency`, so
+    /// `accept` discards the first `latency` outputs.
+    fn accept(&mut self, sample: f32, step: u64) -> Option<(u64, f32)> {
+        if self.warmup > 0 {
+            self.warmup -= 1;
+            return None;
+        }
+
+        self.peak = self.peak.max(sample.abs());
+        self.filled += 1;
+        if self.filled < step {
+            return None;
+        }
+
+        let envelope = self.peak;
+        self.peak = 0.0;
+        self.filled = 0;
+        let index = self.steps_done;
+        self.steps_done += 1;
+        Some((index, envelope))
+    }
+}
+
+/// Sample-by-sample ten-band detector built directly on [`Fir`].
+pub struct ScalarDetector {
+    /// Scalar FIR filters and step accumulators for all ten bands.
+    bands: [ScalarBand; BAND_COUNT],
+    /// Detector step length in samples (`441`).
+    step: u64,
+}
+
+impl ScalarDetector {
+    fn new(kernels: [BandPassKernel; BAND_COUNT], step: u64) -> Self {
+        let bands = kernels.map(|kernel| ScalarBand {
+            fir: Fir::new(kernel.taps),
+            latency: kernel.latency,
+            warmup: kernel.latency,
+            peak: 0.0,
+            filled: 0,
+            steps_done: 0,
+        });
+        ScalarDetector { bands, step }
+    }
+}
+
+impl<I: Iterator<Item = f32>> BandDetector<I> for ScalarDetector {
+    fn advance(
+        &mut self,
+        inner: &mut I,
+        ring: &mut SampleRing,
+        emit_index: u64,
+        mut on_step: impl FnMut(usize, u64, f32),
+    ) -> bool {
+        let Some(sample) = inner.next() else {
+            return false;
+        };
+        // `ring` must never overwrite an unemitted sample.  Detector look-ahead
+        // plus `MAX_GROUP_SAMPLES` stays well below `RING_CAPACITY`.
+        assert!(
+            ring.write_index() - emit_index < ring.capacity() as u64,
+            "ring buffer overflow: look-ahead exceeded RING_CAPACITY"
+        );
+        ring.push(sample);
+
+        let step = self.step;
+        for (index, band) in self.bands.iter_mut().enumerate() {
+            let filtered = band.fir.process(sample);
+            if let Some((step_index, envelope)) = band.accept(filtered, step) {
+                on_step(index, step_index, envelope);
+            }
+        }
+        true
+    }
+
+    fn flush_eof(&mut self, _total_samples: u64, mut on_step: impl FnMut(usize, u64, f32)) {
+        // Each band-pass filter still holds `latency` samples of signal.
+        // Zero inputs flush the filter and evaluate the tail as silence.
+        let step = self.step;
+        for (index, band) in self.bands.iter_mut().enumerate() {
+            for _ in 0..band.latency {
+                let filtered = band.fir.process(0.0);
+                if let Some((step_index, envelope)) = band.accept(filtered, step) {
+                    on_step(index, step_index, envelope);
+                }
+            }
+        }
+    }
+}
+
+/// Step-buffered ten-band detector backed by [`MultiBandFir`].
+///
+/// In sample-by-sample execution, bands have different group delays
+/// (`latency`) and finish step `s` at sample `(s + 1) * step + latency`.
+/// [`MultiBandDetector`] computes all ten peaks of step `s` together in
+/// [`MultiBandFir`] and emits them sorted by `(latency, band_index)` so event
+/// groups match [`ScalarDetector`].
+pub struct MultiBandDetector {
+    /// Multi-band FIR detector.
+    filter_bank: MultiBandFir<BAND_COUNT>,
+    /// Group delay of each band's FIR kernel, in samples.
+    latencies: [usize; BAND_COUNT],
+    /// Band indices sorted by `(latencies[b], b)`.
+    latency_order: [usize; BAND_COUNT],
+    /// Detector step length in samples (`441`).
+    step: usize,
+    /// Scratch buffer that holds newly read samples for one step.
+    read_buf: Vec<f32>,
+    /// Index of the active step that `advance` emits across `latency_order`.
+    current_step: u64,
+    /// Next position in `latency_order` (`0..BAND_COUNT`) to emit for `current_step`.
+    order_pos: usize,
+    /// Precomputed step peaks for `current_step`, indexed by band.
+    envelopes: [f32; BAND_COUNT],
+    /// True after `seed_lookahead` loads the initial `max_latency` samples.
+    seeded: bool,
+    /// True after the upstream iterator returns `None`.
+    eof: bool,
+}
+
+impl MultiBandDetector {
+    fn new(kernels: [BandPassKernel; BAND_COUNT], step: usize) -> Self {
+        let latencies = std::array::from_fn(|b| kernels[b].latency);
+        let mut latency_order = std::array::from_fn(|b| b);
+        latency_order.sort_by_key(|&b| (latencies[b], b));
+
+        let filter_bank = MultiBandFir::new(kernels, step);
+        let read_cap = step.max(filter_bank.max_latency());
+
+        MultiBandDetector {
+            filter_bank,
+            latencies,
+            latency_order,
+            step,
+            read_buf: Vec::with_capacity(read_cap),
+            current_step: 0,
+            order_pos: 0,
+            envelopes: [0.0; BAND_COUNT],
+            seeded: false,
+            eof: false,
+        }
+    }
+
+    /// Reads up to `count` samples from `inner` into `read_buf` and pushes them to `ring`.
+    fn read_into_ring<I: Iterator<Item = f32>>(
+        &mut self,
+        inner: &mut I,
+        ring: &mut SampleRing,
+        emit_index: u64,
+        count: usize,
+    ) {
+        self.read_buf.clear();
+        if !self.eof {
+            for _ in 0..count {
+                match inner.next() {
+                    Some(sample) => self.read_buf.push(sample),
+                    None => {
+                        self.eof = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !self.read_buf.is_empty() {
+            assert!(
+                ring.write_index() + self.read_buf.len() as u64 - emit_index
+                    <= ring.capacity() as u64,
+                "ring buffer overflow: look-ahead exceeded RING_CAPACITY"
+            );
+            for &sample in &self.read_buf {
+                ring.push(sample);
+            }
+        }
+    }
+
+    /// Reads the samples for `current_step` and computes its ten band peaks.
+    ///
+    /// Returns `false` if fewer than `(current_step + 1) * step` real samples exist.
+    fn prepare_step<I: Iterator<Item = f32>>(
+        &mut self,
+        inner: &mut I,
+        ring: &mut SampleRing,
+        emit_index: u64,
+    ) -> bool {
+        if !self.seeded {
+            let lookahead = self.filter_bank.max_latency();
+            self.read_into_ring(inner, ring, emit_index, lookahead);
+            self.filter_bank.seed_lookahead(&self.read_buf);
+            self.seeded = true;
+        }
+        self.read_into_ring(inner, ring, emit_index, self.step);
+        if ring.write_index() < (self.current_step + 1) * self.step as u64 {
+            return false;
+        }
+        self.envelopes = self.filter_bank.process_step(&self.read_buf);
+        true
+    }
+}
+
+impl<I: Iterator<Item = f32>> BandDetector<I> for MultiBandDetector {
+    fn advance(
+        &mut self,
+        inner: &mut I,
+        ring: &mut SampleRing,
+        emit_index: u64,
+        mut on_step: impl FnMut(usize, u64, f32),
+    ) -> bool {
+        if self.order_pos == 0 && !self.prepare_step(inner, ring, emit_index) {
+            return false;
+        }
+
+        let first_band = self.latency_order[self.order_pos];
+        let checkpoint_latency = self.latencies[first_band];
+        let checkpoint_sample =
+            (self.current_step + 1) * self.step as u64 + checkpoint_latency as u64;
+
+        if self.eof && ring.write_index() < checkpoint_sample {
+            return false;
+        }
+
+        let step_index = self.current_step;
+        while self.order_pos < BAND_COUNT {
+            let b = self.latency_order[self.order_pos];
+            if self.latencies[b] != checkpoint_latency {
+                break;
+            }
+            on_step(b, step_index, self.envelopes[b]);
+            self.order_pos += 1;
+        }
+
+        if self.order_pos == BAND_COUNT {
+            self.current_step += 1;
+            self.order_pos = 0;
+        }
+        true
+    }
+
+    fn flush_eof(&mut self, total_samples: u64, mut on_step: impl FnMut(usize, u64, f32)) {
+        let total_steps = total_samples / self.step as u64;
+        if self.current_step < total_steps {
+            debug_assert_eq!(self.current_step + 1, total_steps);
+            let step_index = self.current_step;
+            for &b in &self.latency_order[self.order_pos..] {
+                on_step(b, step_index, self.envelopes[b]);
+            }
+            self.current_step = total_steps;
+            self.order_pos = 0;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // The filter
 // ---------------------------------------------------------------------------
 
+fn split_band_designs() -> ([BandPassKernel; BAND_COUNT], Vec<Band>) {
+    let designs = design_bands();
+    let bands = designs
+        .iter()
+        .map(|design| Band {
+            eq: PeakingDesign::new(
+                SAMPLE_RATE,
+                design.eq_center_hz,
+                design.eq_bandwidth_octaves,
+            ),
+            steps_done: 0,
+            run: None,
+        })
+        .collect();
+    let mut iter = designs.into_iter();
+    let kernels = std::array::from_fn(|_| iter.next().unwrap().kernel);
+    (kernels, bands)
+}
+
 /// De-esser as an iterator adapter.  See the module documentation.
-pub struct DeEsser<I> {
+pub struct DeEsser<I, D = MultiBandDetector> {
     /// Upstream source of samples.
     inner: I,
+    /// Multi-band step detector.
+    detector: D,
 
+    /// Per-band run state and repair EQ parameters.
     bands: Vec<Band>,
     /// Detection threshold as a linear amplitude (10^(-20/20) = 0.1).
     threshold: f32,
@@ -290,38 +561,30 @@ pub struct DeEsser<I> {
     input_done: bool,
 }
 
-impl<I: Iterator<Item = f32>> DeEsser<I> {
+impl<I: Iterator<Item = f32>> DeEsser<I, MultiBandDetector> {
     pub fn new(inner: I) -> Self {
         let step = (SAMPLE_RATE * STEP_MS / 1000.0).floor() as u64;
+        let (kernels, bands) = split_band_designs();
+        DeEsser::with_detector(
+            inner,
+            MultiBandDetector::new(kernels, step as usize),
+            bands,
+            step,
+        )
+    }
+}
+
+impl<I: Iterator<Item = f32>, D: BandDetector<I>> DeEsser<I, D> {
+    fn with_detector(inner: I, detector: D, bands: Vec<Band>, step: u64) -> Self {
         let crossfade = (SAMPLE_RATE * CROSSFADE_MS / 1000.0).round() as u64;
         let threshold = 10f64.powf(THRESHOLD_DB / 20.0) as f32;
-
-        let bands = design_bands()
-            .into_iter()
-            .map(|design| {
-                let latency = design.kernel.latency;
-                Band {
-                    fir: Fir::new(design.kernel.taps),
-                    latency,
-                    eq: PeakingDesign::new(
-                        SAMPLE_RATE,
-                        design.eq_center_hz,
-                        design.eq_bandwidth_octaves,
-                    ),
-                    warmup: latency,
-                    peak: 0.0,
-                    filled: 0,
-                    steps_done: 0,
-                    run: None,
-                }
-            })
-            .collect();
 
         // Longest excerpt the repair stage can ever be asked to filter.
         let max_excerpt = (MAX_RUN_STEPS as u64 * step + 2 * crossfade) as usize;
 
         DeEsser {
             inner,
+            detector,
             bands,
             threshold,
             step,
@@ -340,27 +603,39 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
 
     // -- detection ---------------------------------------------------------
 
-    /// Stores one input sample and runs it through all band detectors.
-    fn push_input(&mut self, sample: f32) {
-        self.ring.push(sample);
-
-        let (step, threshold) = (self.step, self.threshold);
-        // A run can only finish at a step boundary, so at most one run per
-        // band can finish per input sample.
-        let mut finished: [Option<Run>; BAND_COUNT] = [None; BAND_COUNT];
+    /// Advances `self.detector` by one quantum and updates runs and event groups.
+    fn advance_detection(&mut self) {
+        let threshold = self.threshold;
         let mut any_step_closed = false;
 
-        for (index, band) in self.bands.iter_mut().enumerate() {
-            let filtered = band.fir.process(sample);
-            let update = band.accept(filtered, step, threshold);
-            any_step_closed |= update.step_closed;
-            finished[index] = update.finished_run;
-        }
+        let alive = {
+            let DeEsser {
+                inner,
+                detector,
+                bands,
+                ring,
+                events,
+                emit_index,
+                ..
+            } = self;
+            detector.advance(
+                inner,
+                ring,
+                *emit_index,
+                |band_index, step_index, envelope| {
+                    any_step_closed = true;
+                    bands[band_index].steps_done = step_index + 1;
+                    if let Some(run) = bands[band_index].close_step(step_index, envelope, threshold)
+                    {
+                        Self::record_click_into(events, threshold, band_index, run);
+                    }
+                },
+            )
+        };
 
-        for (band_index, run) in finished.iter().enumerate() {
-            if let Some(run) = run {
-                self.record_click(band_index, *run);
-            }
+        if !alive {
+            self.finish_stream();
+            return;
         }
 
         // Nothing downstream can change unless a step boundary was crossed.
@@ -370,20 +645,26 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
     }
 
     /// Merges a finished run into the event that starts at the same step.
-    fn record_click(&mut self, band_index: usize, run: Run) {
-        let ratio = run.peak / self.threshold;
+    #[cold]
+    fn record_click_into(
+        events: &mut VecDeque<Event>,
+        threshold: f32,
+        band_index: usize,
+        run: Run,
+    ) {
+        let ratio = run.peak / threshold;
 
         // Runs finish out of order (bands have different filter delays and
         // different run lengths), so the queue is kept sorted by start step.
         // Searching from the back is cheap because a new click almost always
         // belongs to one of the most recent events.
-        let mut position = self.events.len();
-        while position > 0 && self.events[position - 1].start_step > run.start_step {
+        let mut position = events.len();
+        while position > 0 && events[position - 1].start_step > run.start_step {
             position -= 1;
         }
 
-        if position > 0 && self.events[position - 1].start_step == run.start_step {
-            let event = &mut self.events[position - 1];
+        if position > 0 && events[position - 1].start_step == run.start_step {
+            let event = &mut events[position - 1];
             event.steps = event.steps.max(run.steps);
             event.ratios[band_index] = event.ratios[band_index].max(ratio);
         } else {
@@ -393,7 +674,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
                 ratios: [0.0; BAND_COUNT],
             };
             event.ratios[band_index] = ratio;
-            self.events.insert(position, event);
+            events.insert(position, event);
         }
     }
 
@@ -582,24 +863,27 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
 
     /// Called once the upstream iterator is exhausted.
     fn finish_stream(&mut self) {
-        // The band-pass filters still hold `latency` samples worth of signal.
-        // Feeding zeros flushes them, which analyses the tail of the file
-        // exactly as if the signal continued with silence.
-        let (step, threshold) = (self.step, self.threshold);
-        for index in 0..self.bands.len() {
-            for _ in 0..self.bands[index].latency {
-                let value = self.bands[index].fir.process(0.0);
-                let update = self.bands[index].accept(value, step, threshold);
-                if let Some(run) = update.finished_run {
-                    self.record_click(index, run);
+        let threshold = self.threshold;
+        let total_samples = self.ring.write_index();
+        {
+            let DeEsser {
+                detector,
+                bands,
+                events,
+                ..
+            } = self;
+            detector.flush_eof(total_samples, |band_index, step_index, envelope| {
+                bands[band_index].steps_done = step_index + 1;
+                if let Some(run) = bands[band_index].close_step(step_index, envelope, threshold) {
+                    Self::record_click_into(events, threshold, band_index, run);
                 }
-            }
+            });
         }
 
         // Close runs that are still open at the end of the file.
         for index in 0..self.bands.len() {
             if let Some(run) = self.bands[index].run.take() {
-                self.record_click(index, run);
+                Self::record_click_into(&mut self.events, threshold, index, run);
             }
         }
 
@@ -615,7 +899,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
     }
 }
 
-impl<I: Iterator<Item = f32>> Iterator for DeEsser<I> {
+impl<I: Iterator<Item = f32>, D: BandDetector<I>> Iterator for DeEsser<I, D> {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
@@ -627,27 +911,40 @@ impl<I: Iterator<Item = f32>> Iterator for DeEsser<I> {
                 return Some(sample);
             }
 
-            // 2. Nothing is ready: pull more input, or finish up.
+            // 2. Nothing is ready: advance detection, or stop once flushed.
             if self.input_done {
                 return None;
             }
-            match self.inner.next() {
-                Some(sample) => {
-                    // The ring must never overwrite a sample that has not been
-                    // emitted yet.  The distance between the write position
-                    // and the output position is bounded by the detector
-                    // look-ahead plus MAX_GROUP_SAMPLES, which is well below
-                    // RING_CAPACITY; if this ever fires, those limits and the
-                    // capacity have drifted apart.
-                    assert!(
-                        self.ring.write_index() - self.emit_index < self.ring.capacity() as u64,
-                        "ring buffer overflow: look-ahead exceeded RING_CAPACITY"
-                    );
-                    self.push_input(sample);
-                }
-                None => self.finish_stream(),
-            }
+            self.advance_detection();
         }
+    }
+}
+
+/// Reference de-esser backed by [`ScalarDetector`] and [`Fir`].
+// The CLI binary instantiates `DeEsser`, while tests compare against `ScalarDeEsser`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub struct ScalarDeEsser<I>(DeEsser<I, ScalarDetector>);
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl<I: Iterator<Item = f32>> ScalarDeEsser<I> {
+    /// Builds a de-esser that runs ten scalar [`Fir`] filters sample by sample.
+    pub fn new(inner: I) -> Self {
+        let step = (SAMPLE_RATE * STEP_MS / 1000.0).floor() as u64;
+        let (kernels, bands) = split_band_designs();
+        ScalarDeEsser(DeEsser::with_detector(
+            inner,
+            ScalarDetector::new(kernels, step),
+            bands,
+            step,
+        ))
+    }
+}
+
+impl<I: Iterator<Item = f32>> Iterator for ScalarDeEsser<I> {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        self.0.next()
     }
 }
 
@@ -846,5 +1143,77 @@ mod tests {
         // ... and the silence around it is untouched.
         assert_eq!(&output[..19_000], &input[..19_000]);
         assert_eq!(&output[26_000..], &input[26_000..]);
+    }
+
+    #[test]
+    fn matches_scalar_deesser_bit_for_bit() {
+        let total = 12_000usize;
+        let mut input = vec![0.0f32; total];
+        for (n, slot) in input.iter_mut().enumerate() {
+            let t = n as f64 / SAMPLE_RATE;
+            if (4_500..6_000).contains(&n) {
+                *slot = (0.015 * (2.0 * PI * 4226.6 * t).sin()) as f32;
+            } else {
+                let env = if (1_000..4_500).contains(&n) || (6_000..9_800).contains(&n) {
+                    0.55
+                } else {
+                    0.02
+                };
+                *slot = (env
+                    * ((2.0 * PI * 2700.0 * t).sin()
+                        + 0.7 * (2.0 * PI * 4226.6 * t).cos()
+                        + 0.5 * (2.0 * PI * 7500.0 * t).sin())
+                    + 0.12 * (2.0 * PI * 350.0 * t).sin()) as f32;
+            }
+        }
+
+        let got: Vec<f32> = DeEsser::new(input.iter().copied()).collect();
+        let want: Vec<f32> = ScalarDeEsser::new(input.iter().copied()).collect();
+        assert_eq!(got.len(), want.len());
+        for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+            assert_eq!(g.to_bits(), w.to_bits(), "sample mismatch at index {i}: {g} vs {w}");
+        }
+    }
+
+    #[test]
+    fn tail_sibilant_at_eof_matches_scalar_deesser_across_boundaries() {
+        // Lengths `78` and `224` are the smallest and largest FIR group delays.
+        for length in [0usize, 1, 78, 100, 224, 440, 441, 519, 530, 541, 665, 666, 1000] {
+            let mut input = sine(BAND5_CENTER_HZ, 0.55, length);
+            for (n, s) in input.iter_mut().enumerate() {
+                *s += (0.45 * (2.0 * PI * 7548.0 * n as f64 / SAMPLE_RATE).sin()) as f32;
+            }
+            let got: Vec<f32> = DeEsser::new(input.iter().copied()).collect();
+            let want: Vec<f32> = ScalarDeEsser::new(input.iter().copied()).collect();
+            assert_eq!(got.len(), want.len(), "length={length}");
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                assert_eq!(
+                    g.to_bits(),
+                    w.to_bits(),
+                    "EOF mismatch at length={length}, sample={i}: {g} vs {w}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn special_float_values_and_recovery_match_scalar_deesser() {
+        for special in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut input = vec![0.0f32; 4_410];
+            input[300] = special;
+            let mut burst = sine(BAND5_CENTER_HZ, 0.5, 1_323);
+            fade_edges(&mut burst, 220);
+            input[2_200..2_200 + burst.len()].copy_from_slice(&burst);
+
+            let got: Vec<f32> = DeEsser::new(input.iter().copied()).collect();
+            let want: Vec<f32> = ScalarDeEsser::new(input.iter().copied()).collect();
+            assert_eq!(got.len(), want.len());
+            for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+                if g.is_nan() && w.is_nan() {
+                    continue;
+                }
+                assert_eq!(g.to_bits(), w.to_bits(), "special={special} sample {i}: {g} vs {w}");
+            }
+        }
     }
 }

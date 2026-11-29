@@ -1,12 +1,10 @@
-//! Signal processing building blocks: a band-pass FIR used by the detector and
-//! a peaking (bell) IIR filter used by the repair stage.
+//! This module provides filters for detection and repair.  The detector uses
+//! band-pass FIR filters ([`Fir`] and 16-lane [`VectorizedFir`]).  The repair
+//! stage uses a peaking (bell) IIR filter.
 //!
-//! Everything here is plain scalar floating point arithmetic.  No SIMD, no
-//! FFT, no lookup tables: the intent is that a reader who knows what an FIR
-//! and a biquad are can follow the code line by line.  Filter design is done
-//! in `f64` (it happens once, at start-up), the sample-by-sample work is done
-//! in `f32` for the FIR and in `f64` for the biquad, whose feedback path is
-//! more sensitive to rounding.
+//! Everything here uses portable floating-point arithmetic.  Filter design
+//! runs in `f64` once at start-up.  FIR evaluation runs in `f32`, and the
+//! biquad runs in `f64` because its feedback path is sensitive to precision.
 
 use std::f64::consts::PI;
 
@@ -168,6 +166,215 @@ impl Fir {
 
         self.newest = if self.newest + 1 == len { 0 } else { self.newest + 1 };
         acc
+    }
+}
+
+/// Direct-form FIR filter that evaluates 16 output samples in parallel.
+///
+/// Each lane accumulates taps from index `0` to `taps.len() - 1` in the same
+/// order as [`Fir::process`].  Every IEEE-754 `f32` output is bit-identical to
+/// [`Fir`].
+pub struct VectorizedFir {
+    /// Impulse response where `taps[0]` multiplies the newest sample.
+    taps: Vec<f32>,
+    /// Contiguous buffer of `taps.len() - 1` history samples plus up to `CHUNK` inputs.
+    buf: Vec<f32>,
+}
+
+impl VectorizedFir {
+    /// Number of consecutive output samples that one vector loop evaluates.
+    const BLOCK: usize = 16;
+    /// Maximum input chunk (`32 * BLOCK = 512`) buffered in `buf` per pass.
+    const CHUNK: usize = 32 * Self::BLOCK;
+
+    pub fn new(taps: Vec<f32>) -> Self {
+        assert!(!taps.is_empty());
+        let hist_len = taps.len() - 1;
+        let mut buf = Vec::with_capacity(hist_len + Self::CHUNK);
+        buf.resize(hist_len, 0.0);
+        VectorizedFir { taps, buf }
+    }
+
+    /// Returns the impulse response slice of this filter.
+    pub fn taps(&self) -> &[f32] {
+        &self.taps
+    }
+
+    /// Copies the `taps.len() - 1` samples before a step into filter state.
+    pub fn set_history(&mut self, prev: &[f32]) {
+        let hist_len = self.taps.len() - 1;
+        assert_eq!(prev.len(), hist_len);
+        self.buf.truncate(hist_len);
+        self.buf.copy_from_slice(prev);
+    }
+
+    /// Filters `samples` into `output` (`output.len() == samples.len()`) in 16-sample blocks.
+    pub fn process_block(&mut self, samples: &[f32], output: &mut [f32]) {
+        assert_eq!(samples.len(), output.len());
+        let taps_len = self.taps.len();
+        let hist_len = taps_len - 1;
+
+        for (chunk, out_chunk) in samples
+            .chunks(Self::CHUNK)
+            .zip(output.chunks_mut(Self::CHUNK))
+        {
+            self.buf.truncate(hist_len);
+            self.buf.extend_from_slice(chunk);
+            let count = chunk.len();
+            let mut r = 0usize;
+            while r + Self::BLOCK <= count {
+                let base = hist_len + r;
+                let region = &self.buf[base + 1 - taps_len..base + Self::BLOCK];
+                let mut acc = [0.0f32; Self::BLOCK];
+                for (&tap, win) in self.taps.iter().zip(region.windows(Self::BLOCK).rev()) {
+                    let src: &[f32; Self::BLOCK] = win.try_into().unwrap();
+                    for k in 0..Self::BLOCK {
+                        acc[k] += tap * src[k];
+                    }
+                }
+                out_chunk[r..r + Self::BLOCK].copy_from_slice(&acc);
+                r += Self::BLOCK;
+            }
+            while r < count {
+                let base = hist_len + r;
+                out_chunk[r] = Self::eval_sample(&self.taps, &self.buf[base + 1 - taps_len..=base]);
+                r += 1;
+            }
+            self.retain_history();
+        }
+    }
+
+    /// Filters `samples` in 16-sample blocks and returns the largest output magnitude `|y|`.
+    pub fn process_peak(&mut self, samples: &[f32]) -> f32 {
+        let mut out = [0.0f32; Self::CHUNK];
+        let mut peak = 0.0f32;
+        for chunk in samples.chunks(Self::CHUNK) {
+            let buf = &mut out[..chunk.len()];
+            self.process_block(chunk, buf);
+            for &y in buf.iter() {
+                let v = y.abs();
+                if v > peak {
+                    peak = v;
+                }
+            }
+        }
+        peak
+    }
+
+    /// Evaluates one scalar FIR output over `region` (`region.len() == taps.len()`).
+    #[inline(always)]
+    fn eval_sample(taps: &[f32], region: &[f32]) -> f32 {
+        let mut acc = 0.0f32;
+        for (&tap, &sample) in taps.iter().zip(region.iter().rev()) {
+            acc += tap * sample;
+        }
+        acc
+    }
+
+    /// Moves the newest `taps.len() - 1` samples in `buf` back to `0..hist_len`.
+    fn retain_history(&mut self) {
+        let hist_len = self.taps.len() - 1;
+        if self.buf.len() > hist_len && hist_len > 0 {
+            let total = self.buf.len();
+            self.buf.copy_within(total - hist_len..total, 0);
+        }
+        self.buf.truncate(hist_len);
+    }
+}
+
+/// Filter state and group delay for one sub-band inside [`MultiBandFir`].
+struct BandSlot {
+    /// Band-pass FIR filter for this sub-band.
+    fir: VectorizedFir,
+    /// Group delay of `fir` in samples (`fir.taps().len() / 2`).
+    latency: usize,
+}
+
+/// Multi-band FIR bank that evaluates steps with [`VectorizedFir`].
+///
+/// Each band-pass kernel is symmetric around tap `latency = L / 2`.  That
+/// symmetry gives the causal FIR filter constant group delay `latency`.
+/// Output `y[n]` measures input energy around sample `n - latency`, and the
+/// first `latency` outputs describe positions before sample `0`.
+///
+/// Because the sub-bands have constant relative bandwidth (`27` cycles per
+/// kernel), lower-frequency bands have more taps and a larger `latency` than
+/// higher-frequency bands.  During step `s`, band `b` evaluates outputs at
+/// `s * step + latency_b + r` for `r in 0..step`.  `lead_history` equals
+/// `max_b(L_b - 1 - latency_b)` and `max_latency` equals `max_b(latency_b)`,
+/// so one window of `lead_history + step + max_latency` samples covers every band.
+pub struct MultiBandFir<const N: usize> {
+    /// Per-band filters ordered from low to high frequency.
+    bands: [BandSlot; N],
+    /// Detector step length in samples.
+    step: usize,
+    /// Causal history length before `s * step` (`max_b(L_b - 1 - latency_b)`).
+    lead_history: usize,
+    /// Largest group delay across all `N` bands (`max_b(latency_b)`), in samples.
+    max_latency: usize,
+    /// Contiguous input window of length `lead_history + step + max_latency`.
+    window: Vec<f32>,
+}
+
+impl<const N: usize> MultiBandFir<N> {
+    pub fn new(kernels: [BandPassKernel; N], step: usize) -> Self {
+        assert!(step > 0);
+        let mut lead_history = 0usize;
+        let mut max_latency = 0usize;
+
+        let bands = kernels.map(|kernel| {
+            let taps_len = kernel.taps.len();
+            assert!(taps_len > 0 && kernel.latency < taps_len);
+            lead_history = lead_history.max(taps_len - 1 - kernel.latency);
+            max_latency = max_latency.max(kernel.latency);
+            BandSlot {
+                fir: VectorizedFir::new(kernel.taps),
+                latency: kernel.latency,
+            }
+        });
+
+        assert!(max_latency < step);
+        let window_len = lead_history + step + max_latency;
+
+        MultiBandFir {
+            bands,
+            step,
+            lead_history,
+            max_latency,
+            window: vec![0.0; window_len],
+        }
+    }
+
+    /// Returns the largest group delay across all bands, in samples.
+    #[inline]
+    pub fn max_latency(&self) -> usize {
+        self.max_latency
+    }
+
+    /// Loads the initial look-ahead samples (`samples.len() <= max_latency`) before step `0`.
+    pub fn seed_lookahead(&mut self, samples: &[f32]) {
+        assert!(samples.len() <= self.max_latency);
+        self.window.fill(0.0);
+        let start = self.step + self.lead_history;
+        self.window[start..start + samples.len()].copy_from_slice(samples);
+    }
+
+    /// Shifts the window by `new_samples` (`<= step`, zero-padded at end-of-file) and returns step peaks.
+    pub fn process_step(&mut self, new_samples: &[f32]) -> [f32; N] {
+        assert!(new_samples.len() <= self.step);
+        let keep = self.lead_history + self.max_latency;
+        self.window.copy_within(self.step..self.step + keep, 0);
+        self.window[keep..keep + new_samples.len()].copy_from_slice(new_samples);
+        self.window[keep + new_samples.len()..].fill(0.0);
+
+        let mut envelopes = [0.0f32; N];
+        for (b, band) in self.bands.iter_mut().enumerate() {
+            let first = self.lead_history + band.latency;
+            let hist_len = band.fir.taps().len() - 1;
+            band.fir.set_history(&self.window[first - hist_len..first]);
+            envelopes[b] = band.fir.process_peak(&self.window[first..first + self.step]);
+        }
+        envelopes
     }
 }
 
@@ -338,5 +545,165 @@ mod tests {
             measured_db.abs() < 0.2,
             "expected no change at 500 Hz, measured {measured_db} dB"
         );
+    }
+
+    #[test]
+    fn vectorized_fir_matches_scalar_fir_bit_for_bit() {
+        let kernel = design_band_pass(FS, 2500.0, 2808.37);
+        let total = 2000usize;
+        let signal: Vec<f32> = (0..total)
+            .map(|n| {
+                let t = n as f64 / FS;
+                (0.6 * (2.0 * PI * 2650.0 * t).sin()
+                    + 0.25 * (2.0 * PI * 4100.0 * t + 0.3).cos()
+                    - 0.15 * (2.0 * PI * 630.0 * t).sin()) as f32
+            })
+            .collect();
+
+        for taps in [vec![0.75f32], kernel.taps.clone()] {
+            let hist_len = taps.len() - 1;
+            let mut scalar = Fir::new(taps.clone());
+            let scalar_out: Vec<f32> = signal.iter().map(|&x| scalar.process(x)).collect();
+
+            // Check sequential `process_block` calls across chunk sizes.
+            let mut vec_fir = VectorizedFir::new(taps.clone());
+            let mut vec_out = vec![0.0f32; total];
+            let mut pos = 0usize;
+            for chunk_len in [0usize, 1, 15, 16, 17, 441, 1510] {
+                vec_fir.process_block(
+                    &signal[pos..pos + chunk_len],
+                    &mut vec_out[pos..pos + chunk_len],
+                );
+                pos += chunk_len;
+            }
+            assert_eq!(pos, total);
+            assert_eq!(vec_fir.buf.capacity(), hist_len + VectorizedFir::CHUNK);
+            for (i, (&g, &w)) in vec_out.iter().zip(&scalar_out).enumerate() {
+                assert_eq!(g.to_bits(), w.to_bits(), "process_block mismatch at {i}");
+            }
+
+            // Check consecutive `process_peak` calls without `set_history`.
+            let mut stream_peak = VectorizedFir::new(taps.clone());
+            let mut p = 0usize;
+            for chunk_len in [0usize, 1, 15, 16, 17, 441, 441] {
+                let got = stream_peak.process_peak(&signal[p..p + chunk_len]);
+                let want = scalar_out[p..p + chunk_len]
+                    .iter()
+                    .fold(0.0f32, |acc, y| acc.max(y.abs()));
+                assert_eq!(got.to_bits(), want.to_bits());
+                p += chunk_len;
+            }
+
+            // Check `set_history` and `process_peak` across block and chunk boundary sizes.
+            for count in [0usize, 1, 15, 16, 17, 441, 1200] {
+                let start = hist_len + 37;
+                vec_fir.set_history(&signal[start - hist_len..start]);
+                let got = vec_fir.process_peak(&signal[start..start + count]);
+                let want = scalar_out[start..start + count]
+                    .iter()
+                    .fold(0.0f32, |acc, y| acc.max(y.abs()));
+                assert_eq!(got.to_bits(), want.to_bits(), "process_peak mismatch at count={count}");
+            }
+        }
+
+        // Check signed zero, subnormals, all-NaN, and special IEEE-754 values.
+        let hist_len = kernel.taps.len() - 1;
+        let mut v_zero = VectorizedFir::new(kernel.taps.clone());
+        v_zero.set_history(&vec![-0.0f32; hist_len]);
+        assert_eq!(v_zero.process_peak(&[-0.0f32; 35]).to_bits(), 0.0f32.to_bits());
+
+        let sub = f32::from_bits(1);
+        let mut s_sub = Fir::new(kernel.taps.clone());
+        for _ in 0..hist_len {
+            s_sub.process(sub);
+        }
+        let mut want_sub = 0.0f32;
+        for _ in 0..35 {
+            want_sub = want_sub.max(s_sub.process(sub).abs());
+        }
+        let mut v_sub = VectorizedFir::new(kernel.taps.clone());
+        v_sub.set_history(&vec![sub; hist_len]);
+        assert_eq!(v_sub.process_peak(&[sub; 35]).to_bits(), want_sub.to_bits());
+
+        let mut v_nan = VectorizedFir::new(kernel.taps.clone());
+        v_nan.set_history(&vec![f32::NAN; hist_len]);
+        assert_eq!(v_nan.process_peak(&[f32::NAN; 35]).to_bits(), 0.0f32.to_bits());
+
+        for special in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut buf = signal[..hist_len + 64].to_vec();
+            buf[hist_len + 19] = special;
+            let mut s_sp = Fir::new(kernel.taps.clone());
+            for &x in &buf[..hist_len + 10] {
+                s_sp.process(x);
+            }
+            let mut want_sp = 0.0f32;
+            for &x in &buf[hist_len + 10..hist_len + 45] {
+                want_sp = want_sp.max(s_sp.process(x).abs());
+            }
+
+            let mut v_sp = VectorizedFir::new(kernel.taps.clone());
+            v_sp.set_history(&buf[10..hist_len + 10]);
+            let got_sp = v_sp.process_peak(&buf[hist_len + 10..hist_len + 45]);
+            assert_eq!(got_sp.to_bits(), want_sp.to_bits());
+
+            let mut s_blk = Fir::new(kernel.taps.clone());
+            let want_blk: Vec<f32> = buf.iter().map(|&x| s_blk.process(x)).collect();
+            let mut v_blk = VectorizedFir::new(kernel.taps.clone());
+            let mut got_blk = vec![0.0f32; buf.len()];
+            v_blk.process_block(&buf, &mut got_blk);
+            for (&g, &w) in got_blk.iter().zip(&want_blk) {
+                assert!((g.is_nan() && w.is_nan()) || g.to_bits() == w.to_bits());
+            }
+        }
+    }
+
+    #[test]
+    fn multi_band_fir_matches_scalar_fir_across_steps_and_eof() {
+        let kernels: [BandPassKernel; 10] = crate::deesser::design_bands()
+            .into_iter()
+            .map(|d| d.kernel)
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap_or_else(|_| unreachable!());
+        let latencies: [usize; 10] = std::array::from_fn(|b| kernels[b].latency);
+        let mut scalar_firs: [Fir; 10] = std::array::from_fn(|b| Fir::new(kernels[b].taps.clone()));
+        let step = 441usize;
+        let mut bank = MultiBandFir::<10>::new(kernels, step);
+
+        let total = 1_800usize;
+        let signal: Vec<f32> = (0..total)
+            .map(|n| {
+                let t = n as f64 / FS;
+                (0.45 * (2.0 * PI * 2650.0 * t).sin()
+                    + 0.35 * (2.0 * PI * 4226.6 * t + 0.4).cos()
+                    + 0.25 * (2.0 * PI * 7548.0 * t).sin()) as f32
+            })
+            .collect();
+
+        let look = bank.max_latency();
+        bank.seed_lookahead(&signal[..look]);
+        let mut pos = look;
+
+        let max_lat = *latencies.iter().max().unwrap();
+        let mut scalar_outs: [Vec<f32>; 10] = std::array::from_fn(|_| Vec::new());
+        for &x in signal.iter().chain(std::iter::repeat_n(&0.0f32, max_lat)) {
+            for b in 0..10 {
+                scalar_outs[b].push(scalar_firs[b].process(x));
+            }
+        }
+
+        let full_steps = total / step;
+        for s in 0..full_steps {
+            let end = (pos + step).min(total);
+            let got = bank.process_step(&signal[pos..end]);
+            pos = end;
+            for b in 0..10 {
+                let start = s * step + latencies[b];
+                let want = scalar_outs[b][start..start + step]
+                    .iter()
+                    .fold(0.0f32, |acc, y| acc.max(y.abs()));
+                assert_eq!(got[b].to_bits(), want.to_bits(), "step {s} band {b}");
+            }
+        }
     }
 }
