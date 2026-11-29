@@ -88,10 +88,10 @@ const CROSSFADE_MS: f64 = 5.0;
 const MAX_RUN_STEPS: u32 = 100;
 /// Longest chain of overlapping events that is repaired as one unit (2 s).
 const MAX_GROUP_SAMPLES: u64 = 2 * 44_100;
-/// Ring buffer capacity (4 s).  It must exceed `MAX_GROUP_SAMPLES` plus the
-/// detector look-ahead by a comfortable margin; see the assertion in
-/// `push_ring_up_to`.
-const RING_CAPACITY: usize = 4 * 44_100;
+/// Ring buffer capacity (`2^18 = 262,144` samples, ~5.94 s).  Power of two so
+/// `SampleRing` indexes slots with a bitmask; exceeds `MAX_GROUP_SAMPLES` plus
+/// the detector look-ahead by a wide margin (see `push_ring_up_to`).
+const RING_CAPACITY: usize = 1 << 18;
 /// Number of completed steps accumulated in [`InputWindow`] before shifting
 /// old history down.
 const DET_COMPACT_STEPS: usize = 16;
@@ -567,9 +567,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
             "ring buffer overflow: look-ahead exceeded RING_CAPACITY"
         );
 
-        for &sample in self.window.real_samples(current_write, target_write) {
-            self.ring.push(sample);
-        }
+        self.ring.push_slice(self.window.real_samples(current_write, target_write));
     }
 
     /// Merges a finished run into the event that starts at the same step.
@@ -733,13 +731,12 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
             }
             let length = (end - start) as usize;
 
+            let (head, tail) = ring.slices(start, length);
             excerpt.clear();
+            excerpt.extend_from_slice(head);
+            excerpt.extend_from_slice(tail);
             filtered.clear();
-            for offset in 0..length as u64 {
-                let value = ring.get(start + offset);
-                excerpt.push(value);
-                filtered.push(value);
-            }
+            filtered.extend_from_slice(excerpt);
 
             // Cascade of peaking filters, from the lowest band upwards.
             for (band_index, band) in bands.iter().enumerate() {
@@ -754,11 +751,7 @@ impl<I: Iterator<Item = f32>> DeEsser<I> {
             }
 
             // Fade the correction in and out so that it cannot click.
-            for offset in 0..length {
-                let fade = trapezoid(offset, length, crossfade as usize);
-                let delta = (filtered[offset] - excerpt[offset]) * fade;
-                ring.add(start + offset as u64, delta);
-            }
+            apply_trapezoid_correction(ring, start, filtered, excerpt, crossfade as usize);
         }
 
         group.clear();
@@ -854,21 +847,58 @@ impl<I: Iterator<Item = f32>> Iterator for DeEsser<I> {
     }
 }
 
-/// Trapezoidal fade used to blend a correction in and out.
+/// Blends `filtered - excerpt` into `ring` at `start..start + length` with a
+/// trapezoidal fade.
 ///
-/// Rises linearly from 0 to 1 over the first `ramp` samples, stays at 1, and
-/// falls back to 0 over the last `ramp` samples.  With `ramp == 0` it is a
-/// plain rectangle.
-fn trapezoid(offset: usize, length: usize, ramp: usize) -> f32 {
+/// Rises linearly from 0 to 1 over the first `ramp` samples, stays at 1 across
+/// the middle body (added directly over contiguous ring slices without
+/// per-sample branches), and falls back to 0 over the last `ramp` samples.
+/// With `ramp == 0` (or `length <= 2 * ramp`) it is a plain rectangle.
+fn apply_trapezoid_correction(
+    ring: &mut SampleRing,
+    start: u64,
+    filtered: &[f32],
+    excerpt: &[f32],
+    ramp: usize,
+) {
+    let length = filtered.len();
+    debug_assert_eq!(length, excerpt.len());
+    let add_unity_span = |ring: &mut SampleRing, span_start: u64, f: &[f32], e: &[f32]| {
+        let (head, tail) = ring.slices_mut(span_start, f.len());
+        let split = head.len();
+        for ((dst, &fv), &ev) in head.iter_mut().zip(&f[..split]).zip(&e[..split]) {
+            *dst += fv - ev;
+        }
+        for ((dst, &fv), &ev) in tail.iter_mut().zip(&f[split..]).zip(&e[split..]) {
+            *dst += fv - ev;
+        }
+    };
+
     if ramp == 0 || length <= 2 * ramp {
-        return 1.0;
+        add_unity_span(ring, start, filtered, excerpt);
+        return;
     }
-    if offset <= ramp {
-        offset as f32 / ramp as f32
-    } else if offset >= length - ramp {
-        (length - offset) as f32 / ramp as f32
-    } else {
-        1.0
+
+    let ramp_f32 = ramp as f32;
+    for offset in 0..=ramp {
+        let fade = offset as f32 / ramp_f32;
+        ring.add(start + offset as u64, (filtered[offset] - excerpt[offset]) * fade);
+    }
+
+    let mid_start = ramp + 1;
+    let mid_end = length - ramp;
+    if mid_start < mid_end {
+        add_unity_span(
+            ring,
+            start + mid_start as u64,
+            &filtered[mid_start..mid_end],
+            &excerpt[mid_start..mid_end],
+        );
+    }
+
+    for offset in mid_end..length {
+        let fade = (length - offset) as f32 / ramp_f32;
+        ring.add(start + offset as u64, (filtered[offset] - excerpt[offset]) * fade);
     }
 }
 
@@ -1403,6 +1433,86 @@ mod tests {
         assert_eq!(got.len(), want.len());
         for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
             assert_eq!(g.to_bits(), w.to_bits(), "sample {i}: {g} vs {w}");
+        }
+    }
+
+    #[test]
+    fn apply_trapezoid_correction_matches_scalar_across_wrap_and_regimes() {
+        for (length, ramp) in [(10usize, 0usize), (6, 3), (7, 3), (12, 3)] {
+            let mut ring_got = SampleRing::new(16);
+            let mut ring_want = SampleRing::new(16);
+            // Advance to slot 11 so spans of length >= 6 straddle slot `15 -> 0`.
+            let init: Vec<f32> = (0..27)
+                .map(|i| if i == 15 { -0.0 } else { (i as f32) * 0.25 - 2.0 })
+                .collect();
+            ring_got.push_slice(&init[..16]);
+            ring_got.push_slice(&init[16..]);
+            ring_want.push_slice(&init[..16]);
+            ring_want.push_slice(&init[16..]);
+
+            let start = 11u64;
+            let excerpt: Vec<f32> = (0..length).map(|i| ring_want.get(start + i as u64)).collect();
+            let mut filtered: Vec<f32> = excerpt
+                .iter()
+                .enumerate()
+                .map(|(i, &x)| x - (i as f32 + 1.0) * 0.125)
+                .collect();
+            // Include an exact `-0.0` difference at one unity-gain sample.
+            if length > 4 {
+                filtered[4] = excerpt[4];
+            }
+
+            apply_trapezoid_correction(&mut ring_got, start, &filtered, &excerpt, ramp);
+
+            for off in 0..length {
+                let fade = if ramp == 0 || length <= 2 * ramp {
+                    1.0
+                } else if off <= ramp {
+                    off as f32 / ramp as f32
+                } else if off >= length - ramp {
+                    (length - off) as f32 / ramp as f32
+                } else {
+                    1.0
+                };
+                ring_want.add(start + off as u64, (filtered[off] - excerpt[off]) * fade);
+            }
+
+            for idx in ring_want.oldest_index()..ring_want.write_index() {
+                assert_eq!(
+                    ring_got.get(idx).to_bits(),
+                    ring_want.get(idx).to_bits(),
+                    "len={length}, ramp={ramp}, idx={idx}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn repair_across_ring_capacity_wrap_boundary_is_bit_exact() {
+        // Place an identical sibilant burst straddling `RING_CAPACITY` (`262,144`)
+        // vs. in a short non-wrapping buffer, verifying wrapped `slices` and
+        // `slices_mut` paths in `repair_group` / `apply_trapezoid_correction`.
+        let burst_len = 4_410usize;
+        let mut burst = sine(BAND5_CENTER_HZ, 0.6, burst_len);
+        fade_edges(&mut burst, 441);
+
+        let short_start = 4_410usize;
+        let mut short_in = vec![0.0f32; short_start + burst_len + 4_410];
+        short_in[short_start..short_start + burst_len].copy_from_slice(&burst);
+        let short_out: Vec<f32> = short_in.iter().copied().deesser().collect();
+
+        // Align `wrap_start` to the same step boundary modulo `441` (`590 * 441 = 260_190`),
+        // so `260_190 .. 264_600` straddles `RING_CAPACITY = 262_144`.
+        let wrap_start = 590 * 441;
+        let mut wrap_in = vec![0.0f32; wrap_start + burst_len + 4_410];
+        wrap_in[wrap_start..wrap_start + burst_len].copy_from_slice(&burst);
+        let wrap_out: Vec<f32> = wrap_in.iter().copied().deesser().collect();
+
+        let span = burst_len + 2 * 441;
+        for i in 0..span {
+            let g = wrap_out[wrap_start - 441 + i];
+            let w = short_out[short_start - 441 + i];
+            assert_eq!(g.to_bits(), w.to_bits(), "wrap mismatch at offset {i}: {g} vs {w}");
         }
     }
 }
